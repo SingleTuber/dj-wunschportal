@@ -7,6 +7,7 @@ import test from "node:test";
 
 test("Core beantwortet eine Statusabfrage im eigenen Prozess", async () => {
   const child = spawn(process.execPath, ["dist/core/src/main.mjs"], {
+    env: { ...process.env, MWP_DB_PATH: ":memory:" },
     stdio: ["ignore", "pipe", "inherit"]
   });
   const closed = once(child, "close");

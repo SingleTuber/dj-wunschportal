@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getHealth } from "./health.mjs";
 
+import { openPortal } from "./portal.mjs";
+import { fail } from "../../shared/portal-http.mjs";
+
+const portal = openPortal();
 const windows = process.platform === "win32";
 const directory = windows ? undefined : mkdtempSync(join(tmpdir(), "mwp-core-"));
 const endpoint = directory
@@ -17,16 +21,22 @@ const server = createServer((request, response) => {
     response.end(JSON.stringify(getHealth()));
     return;
   }
-  response.writeHead(404);
-  response.end();
+  portal.route(request, response).catch(error => fail(response, error));
 });
 
 if (directory) {
   const privateDirectory = directory;
   process.once("exit", () => rmdirSync(privateDirectory));
 }
-process.once("SIGINT", () => server.close());
-process.once("SIGTERM", () => server.close());
+let stopping = false;
+function stop() {
+  if (stopping) return;
+  stopping = true;
+  server.close();
+  portal.close();
+}
+process.once("SIGINT", stop);
+process.once("SIGTERM", stop);
 
 server.listen(endpoint, () => {
   console.log(JSON.stringify({ service: "core", endpoint }));

@@ -1,16 +1,17 @@
 {
-    "name": "dj-wunschportal",
-    "version": "0.0.0",
-    "private": true,
-    "packageManager": "npm@11.19.0",
-    "engines": {
-        "node": "24.21.0",
-        "npm": "11.19.0"
-    },
-    "devDependencies": {
-        "typescript": "7.0.2"
-    },
-    "scripts": {
-        "build": "tsc -p tsconfig.json"
-    }
+  "name": "dj-wunschportal",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "npm@11.19.0",
+  "engines": {
+    "node": "24.21.0",
+    "npm": "11.19.0"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test tests/core-health.test.mjs"
+  }
 }

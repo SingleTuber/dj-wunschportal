@@ -13,7 +13,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test tests/core-health.test.mjs tests/gateway-health.test.mjs",
-    "start:gateway": "node dist/gateway/src/main.mjs"
+    "test": "npm run build && node --test tests/core-health.test.mjs tests/http-services.test.mjs",
+    "start:gateway": "node dist/gateway/src/main.mjs",
+    "start:admin": "node dist/admin/src/main.mjs"
   }
 }

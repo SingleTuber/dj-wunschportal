@@ -15,6 +15,7 @@
   },
   "include": [
     "apps/core/src/**/*.mts",
-    "apps/gateway/src/**/*.mts"
+    "apps/gateway/src/**/*.mts",
+    "apps/admin/src/**/*.mts"
   ]
 }

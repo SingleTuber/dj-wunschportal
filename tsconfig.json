@@ -2,12 +2,19 @@
   "compilerOptions": {
     "target": "ES2022",
     "module": "NodeNext",
-    "lib": ["ES2022"],
-    "types": [],
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "node"
+    ],
     "strict": true,
     "noEmitOnError": true,
     "rootDir": "apps",
     "outDir": "dist"
   },
-  "include": ["apps/core/src/**/*.mts"]
+  "include": [
+    "apps/core/src/**/*.mts",
+    "apps/gateway/src/**/*.mts"
+  ]
 }

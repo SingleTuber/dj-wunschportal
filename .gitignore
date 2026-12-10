@@ -1,0 +1,22 @@
+# Node.js und Build-Ausgaben
+node_modules/
+dist/
+coverage/
+
+# Lokale Konfiguration
+.env
+.env.*
+!.env.example
+
+# Lokale SQLite-Datenbanken und Journaldateien
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+
+# Protokolle und Browser-Testausgaben
+*.log
+playwright-report/
+test-results/

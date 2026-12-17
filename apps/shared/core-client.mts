@@ -7,13 +7,16 @@ function endpoint() {
   return socketPath;
 }
 
-export async function callCore(path: string, method = "GET", form?: URLSearchParams) {
+export async function callCore(path: string, method = "GET", form?: URLSearchParams, guestHash?: string) {
   const socketPath = endpoint();
   const body = form?.toString();
   try {
     const response = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
       const req = request({ socketPath, path, method, agent: false, signal: AbortSignal.timeout(6000),
-        headers: body === undefined ? {} : { "content-type": "application/x-www-form-urlencoded" }
+        headers: {
+          ...(body === undefined ? {} : { "content-type": "application/x-www-form-urlencoded" }),
+          ...(guestHash ? { "x-guest-hash": guestHash } : {})
+        }
       }, resolve);
       req.on("error", reject);
       req.end(body);
@@ -31,8 +34,10 @@ export async function callCore(path: string, method = "GET", form?: URLSearchPar
   }
 }
 
-export function relayEvents(res: ServerResponse, path: "/events" | "/submissions/events" = "/events") {
-  const req = request({ socketPath: endpoint(), path, agent: false }, stream => {
+export function relayEvents(res: ServerResponse, path: "/events" | "/submissions/events" = "/events", guestHash?: string) {
+  const req = request({ socketPath: endpoint(), path, agent: false,
+    headers: guestHash ? { "x-guest-hash": guestHash } : {}
+  }, stream => {
     if (stream.statusCode !== 200) { stream.resume(); res.writeHead(503).end(); return; }
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     stream.on("error", () => res.end());

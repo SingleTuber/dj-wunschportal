@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -42,8 +43,10 @@ async function currentId(guestUrl) {
   return match[1];
 }
 
-async function watchIntake(t, guest) {
-  const stream = await fetch(guest + "/annahme/status", { signal: AbortSignal.timeout(12000) });
+async function watchIntake(t, guest, cookie) {
+  const stream = await fetch(guest + (cookie ? "/wunsch/aktuell" : "/annahme/status"), {
+    headers: cookie ? { cookie } : {}, signal: AbortSignal.timeout(12000)
+  });
   const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
   t.after(() => reader.cancel());
   let pending = "";
@@ -96,7 +99,9 @@ test("Gastlink, Bestätigung und DJ-Aktion über drei Prozesse", { timeout: 2000
   assert.equal(created.status, 303);
   assert.match(await nextEvent(), /data: changed/);
   await reader.cancel();
-  assert.match(await (await fetch(guest + created.headers.get("location"))).text(), /Wunsch angekommen/);
+  const cookie = created.headers.get("set-cookie").split(";")[0];
+  const receipt = await fetch(guest + created.headers.get("location"), { headers: { cookie } });
+  assert.match(await receipt.text(), /Eingegangen.*Dein Musikwunsch ist beim DJ angekommen/);
 
   const adminPage = await fetch(admin + "/");
   assert.equal(adminPage.headers.get("referrer-policy"), "same-origin");
@@ -195,7 +200,7 @@ test("Gleichzeitige Wünsche ergeben einen Eintrag und den passenden Hinweis fü
   assert.deepEqual(responses.map(response => response.status).sort(), [303, 422, 422]);
   for (const response of responses.filter(response => response.status === 422)) {
     const html = await response.text();
-    assert.match(html, /steht schon auf der Wunschliste/);
+    assert.match(html, /wurde für diese Veranstaltung schon eingereicht/);
     assert.match(html, /value="A &amp; B"/);
     assert.match(html, /<button class="submit">/);
     assert.doesNotMatch(html, /nach der Pause/);
@@ -365,4 +370,108 @@ test("Für den Ausdruck zählt die konfigurierte HTTPS-Adresse des Gästeportals
   const html = await (await fetch("http://127.0.0.1:" + port + "/qr")).text();
   assert.match(html, /href="https:\/\/musik\.example\.org\/wunsch"/);
   assert.doesNotMatch(html, /Lokale Vorschau|127\.0\.0\.1/);
+});
+
+async function newGuest({ guestUrl, eventId, guest }) {
+  const page = await fetch(guestUrl);
+  const header = page.headers.get("set-cookie");
+  assert.match(header, /Path=\/wunsch; HttpOnly; SameSite=Lax/);
+  const cookie = header.split(";")[0];
+  return {
+    cookie,
+    async view() {
+      const response = await fetch(guestUrl, { headers: { cookie } });
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      return response.text();
+    },
+    submit(title) {
+      return fetch(guestUrl, {
+        method: "POST", redirect: "manual", headers: { cookie, origin: guest },
+        body: new URLSearchParams({ eventId, title, artist: "Band" })
+      });
+    }
+  };
+}
+
+test("Zwei Gäste erhalten live nur ihre eigenen Wünsche mit genau vier möglichen Status", { timeout: 20000 }, async t => {
+  const portal = await activePortal(t);
+  const { guest, guestUrl, eventId, admin, post } = portal;
+  const a = await newGuest(portal);
+  const b = await newGuest(portal);
+  assert.notEqual(a.cookie, b.cookie);
+  const nextA = await watchIntake(t, guest, a.cookie);
+  const nextB = await watchIntake(t, guest, b.cookie);
+  const empty = { eventId, paused: false, wishes: [] };
+  assert.deepEqual(await nextA(), empty);
+  assert.deepEqual(await nextB(), empty);
+  const song = (title, status) => ({ title, artist: "Band", status });
+  const first = "<Licht> & Ton";
+  const second = "Nachtzug";
+  assert.equal((await a.submit(first)).status, 303);
+  assert.deepEqual(await nextA(), { ...empty, wishes: [song(first, "received")] });
+  assert.equal((await b.submit(second)).status, 303);
+  assert.deepEqual(await nextB(), { ...empty, wishes: [song(second, "received")] });
+  const mine = await a.view();
+  assert.match(mine, /&lt;Licht&gt; &amp; Ton/);
+  assert.match(mine, /Eingegangen/);
+  assert.doesNotMatch(mine, /Nachtzug|Wartezeit|Warteschlange|Position|Platz|<Licht>|mwp_guest/);
+  const dj = await (await fetch(admin + "/")).text();
+  assert.match(dj, /action="\/wuensche\/1\/vormerken"/);
+  assert.match(dj, /action="\/wuensche\/2\/ablehnen"/);
+  assert.doesNotMatch(dj, /mwp_guest|guest_hash|[0-9a-f]{64}/);
+  const action = (id, name) => "/wuensche/" + id + "/" + name;
+  assert.equal((await post(guest + action(1, "vormerken"))).status, 404);
+  assert.equal((await post(admin + action(2, "ablehnen"), {}, guest)).status, 403);
+  assert.equal((await post(admin + action(1, "vormerken"))).status, 303);
+  assert.deepEqual(await nextA(), { ...empty, wishes: [song(first, "reserved")] });
+  assert.match(await a.view(), /Vorgemerkt.*Der DJ hat deinen Musikwunsch vorgemerkt/);
+  assert.equal((await post(admin + action(1, "gespielt"))).status, 303);
+  assert.deepEqual(await nextA(), { ...empty, wishes: [song(first, "played")] });
+  assert.match(await a.view(), /Gespielt.*Dein Musikwunsch wurde gespielt/);
+  assert.equal((await post(admin + action(2, "ablehnen"))).status, 303);
+  assert.deepEqual(await nextB(), { ...empty, wishes: [song(second, "rejected")] });
+  const rejected = await b.view();
+  assert.match(rejected, /Abgelehnt.*Dein Musikwunsch kann heute leider nicht berücksichtigt werden/);
+  assert.doesNotMatch(rejected, /Licht/);
+  assert.equal((await post(admin + action(1, "ablehnen"))).status, 409);
+  assert.equal((await post(admin + action(2, "gespielt"))).status, 409);
+  const duplicate = await a.submit(second);
+  assert.equal(duplicate.status, 422);
+  const warning = await duplicate.text();
+  assert.match(warning, /schon eingereicht/);
+  assert.doesNotMatch(warning, /Abgelehnt/);
+  assert.equal((await a.submit("Sommer")).status, 303);
+  const both = [song("Sommer", "received"), song(first, "played")];
+  assert.deepEqual(await nextA(), { ...empty, wishes: both });
+  assert.equal((await post(admin + "/annahme/pausieren")).status, 303);
+  assert.deepEqual(await nextA(), { eventId, paused: true, wishes: both });
+  assert.deepEqual(await nextB(), { eventId, paused: true, wishes: [song(second, "rejected")] });
+  const tampered = await fetch(guestUrl, { headers: {
+    cookie: a.cookie.slice(0, -1) + (a.cookie.endsWith("a") ? "b" : "a"),
+    "x-guest-hash": createHash("sha256").update(b.cookie.split("=")[1]).digest("hex")
+  } });
+  assert.doesNotMatch(await tampered.text(), /Sommer|Licht|Nachtzug/);
+});
+
+test("Veranstaltungsende leert die persönliche Ansicht und wechselt die Gastkennung", { timeout: 20000 }, async t => {
+  const portal = await activePortal(t);
+  const { guest, guestUrl, admin, post } = portal;
+  const a = await newGuest(portal);
+  assert.equal((await a.submit("Freitag")).status, 303);
+  const next = await watchIntake(t, guest, a.cookie);
+  assert.equal((await next()).wishes[0].title, "Freitag");
+  assert.equal((await post(admin + "/veranstaltung/beenden", { confirm: "yes" })).status, 303);
+  assert.deepEqual(await next(), { eventId: "", paused: false });
+  const idle = await fetch(guestUrl, { headers: { cookie: a.cookie } });
+  assert.match(idle.headers.get("set-cookie"), /Max-Age=0/);
+  assert.equal((await postForm(admin + "/veranstaltung/starten", { name: "Samstag" })).status, 303);
+  const fresh = await fetch(guestUrl, { headers: { cookie: a.cookie } });
+  assert.notEqual(fresh.headers.get("set-cookie").split(";")[0], a.cookie);
+  assert.doesNotMatch(await fresh.text(), /Freitag/);
+  assert.equal((await a.submit("Veraltet")).status, 412);
+  const b = await newGuest({ ...portal, eventId: await currentId(guestUrl) });
+  assert.equal((await b.submit("Samstag")).status, 303);
+  assert.equal((await post(admin + "/wuensche/1/ablehnen")).status, 412);
+  assert.doesNotMatch(await a.view(), /Samstag/);
+  assert.match(await b.view(), /Eingegangen/);
 });

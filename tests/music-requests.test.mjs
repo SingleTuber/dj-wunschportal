@@ -134,3 +134,40 @@ test('Übernahme, Neustart und atomare Bereinigung einer Veranstaltung', () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Persönliche Status überstehen Neustart und werden mit der Veranstaltung gelöscht', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mwp-personal-'))
+  const file = join(dir, 'test.sqlite')
+  let db
+  try {
+    db = new DatabaseSync(file)
+    const store = createMusicRequestStore(db)
+    const events = createEventStore(db)
+    events.start('Abend')
+    const eventId = events.current().id
+    const guestHash = 'a'.repeat(64)
+    const song = { eventId, artist: 'Band', title: 'Altbestand' }
+    store.add(song)
+    const first = store.add({ ...song, title: 'Eins', guestHash })
+    const second = store.add({ ...song, title: 'Zwei', guestHash })
+    store.changeStatus(eventId, first, 'reserved')
+    store.changeStatus(eventId, second, 'rejected')
+    db.close()
+    db = undefined
+    db = new DatabaseSync(file)
+    const reopened = createMusicRequestStore(db)
+    assert.deepEqual(reopened.forGuest(eventId, guestHash).map(row => ({ ...row })), [
+      { title: 'Zwei', artist: 'Band', status: 'rejected' },
+      { title: 'Eins', artist: 'Band', status: 'reserved' }
+    ])
+    assert.deepEqual(reopened.forGuest(eventId, 'b'.repeat(64)), [])
+    assert.deepEqual(reopened.forGuest('andere Veranstaltung', guestHash), [])
+    assert.equal(reopened.forDj(eventId).open.length, 2)
+    assert.equal(reopened.forDj(eventId).rejected.length, 1)
+    assert.equal(createEventStore(db).end(eventId), true)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM music_requests WHERE guest_hash IS NOT NULL').get().n, 0)
+  } finally {
+    db?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

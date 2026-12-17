@@ -4,8 +4,8 @@ import { callCore, relayEvents } from "../../shared/core-client.mjs";
 import { escapeHtml, page } from "../../shared/page.mjs";
 import { checkLocalRequest, HttpError, readForm, redirect, reply } from "../../shared/portal-http.mjs";
 
-interface Song { id: number; title: string; artist: string }
-interface DjList { event: { id: string; name: string }; paused: boolean; open: Song[]; played: Song[] }
+interface Song { id: number; title: string; artist: string; status: string }
+interface DjList { event: { id: string; name: string }; paused: boolean; open: Song[]; played: Song[]; rejected: Song[] }
 
 function eventField(id: string) {
   return `<input type="hidden" name="eventId" value="${escapeHtml(id)}">`;
@@ -13,8 +13,15 @@ function eventField(id: string) {
 
 function items(songs: Song[], eventId?: string) {
   return songs.map(song => {
-    return `<li><div><strong>${escapeHtml(song.title)}</strong>${escapeHtml(song.artist)}</div>${eventId ? `<form method="post" action="/wuensche/${song.id}/gespielt">
-      ${eventField(eventId)}<button class="quiet">Als gespielt markieren</button></form>` : ""}</li>`;
+    const reserved = song.status === "reserved";
+    const action = (route: string, label: string) => eventId ? `<form method="post" action="/wuensche/${song.id}/${route}">
+      ${eventField(eventId)}<button class="quiet ${route}">${label}</button></form>` : "";
+    return `<li><div><strong>${escapeHtml(song.title)}</strong>${escapeHtml(song.artist)}
+      ${reserved ? '<b class="reserved">Vorgemerkt</b>' : ""}</div>
+      ${eventId ? `<div class="actions">
+        ${reserved ? "" : action("vormerken", "Vormerken")}
+        ${action("gespielt", "Gespielt")}
+        ${action("ablehnen", "Ablehnen")}</div>` : ""}</li>`;
   }).join("");
 }
 
@@ -38,14 +45,15 @@ function panel(list: DjList | null) {
     <div class="row"><h2>Offen (${list.open.length})</h2><a href="/">Aktualisieren</a></div>
     ${list.open.length ? "<ul>" + items(list.open, id) + "</ul>" : "<p>Aktuell sind keine Wünsche offen.</p>"}
     <details><summary>Gespielt (${list.played.length})</summary><ul>${items(list.played)}</ul></details>
+    <details><summary>Abgelehnt (${list.rejected.length})</summary><ul>${items(list.rejected)}</ul></details>
     <a class="end-link" href="/veranstaltung/${id}/beenden">Veranstaltung beenden</a>`;
 }
 
 function confirmation(list: DjList) {
   return page("Veranstaltung beenden", `<section><h1>Veranstaltung beenden?</h1>
     <strong>${escapeHtml(list.event.name)}</strong>
-    <p>Offen (${list.open.length}) · Gespielt (${list.played.length})</p>
-    <p>Alle Wünsche dieser Veranstaltung, auch neu eingehende, und ihr Spielstatus werden endgültig gelöscht.
+    <p>Offen (${list.open.length}) · Gespielt (${list.played.length}) · Abgelehnt (${list.rejected.length})</p>
+    <p>Alle Wünsche dieser Veranstaltung, auch neu eingehende, und ihre Statusangaben werden endgültig gelöscht.
     Der gemeinsame QR-Code bleibt für die nächste Veranstaltung gültig.</p>
     <form class="row" method="post" action="/veranstaltung/beenden">
       ${eventField(list.event.id)}
@@ -69,10 +77,10 @@ events.onmessage = async () => {
     if (target.querySelector("#name") && template.content.querySelector("#name")) return;
     const previousId = target.querySelector('[name="eventId"]')?.value;
     const sameEvent = previousId && previousId === template.content.querySelector('[name="eventId"]')?.value;
-    const opened = target.querySelector("details")?.open;
+    const opened = Array.from(target.querySelectorAll("details"), item => item.open);
     const focused = document.activeElement?.closest("form")?.getAttribute("action");
     target.replaceChildren(template.content);
-    if (sameEvent && opened) target.querySelector("details").open = true;
+    if (sameEvent) target.querySelectorAll("details").forEach((item, index) => item.open = !!opened[index]);
     if (sameEvent && focused) Array.from(target.querySelectorAll("form"))
       .find(form => form.getAttribute("action") === focused)?.querySelector("button")?.focus();
   } catch { /* The refresh link remains available. */ }
@@ -105,14 +113,15 @@ startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res
     return reply(res, 200, confirmation(list), "text/html");
   }
   if (req.method === "POST") {
-    const mark = /^\/wuensche\/([1-9]\d*)\/gespielt$/.exec(req.url ?? "");
+    const mark = /^\/wuensche\/([1-9]\d*)\/(vormerken|gespielt|ablehnen)$/.exec(req.url ?? "");
     const routes = new Map([
       ["/veranstaltung/starten", "/event/start"],
       ["/veranstaltung/beenden", "/event/end"],
       ["/annahme/pausieren", "/submissions/pause"],
       ["/annahme/oeffnen", "/submissions/resume"]
     ]);
-    const path = mark ? "/requests/" + mark[1] + "/played" : routes.get(req.url ?? "");
+    const actions = new Map([["vormerken", "reserved"], ["gespielt", "played"], ["ablehnen", "rejected"]]);
+    const path = mark ? "/requests/" + mark[1] + "/" + actions.get(mark[2]) : routes.get(req.url ?? "");
     if (path) {
       try {
         await callCore(path, "POST", await readForm(req));

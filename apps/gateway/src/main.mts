@@ -2,28 +2,10 @@ import { startHealthServer } from "../../shared/health-server.mjs";
 import { callCore, relayEvents } from "../../shared/core-client.mjs";
 import { escapeHtml, page } from "../../shared/page.mjs";
 import { checkLocalRequest, HttpError, readForm, redirect, reply, songFields } from "../../shared/portal-http.mjs";
+import { forEvent, personal, readGuest, setGuest, submissionScript, type Intake } from "./personal.mjs";
 
-const submissionScript = `
-const form = document.querySelector("form");
-const currentId = form?.querySelector('[name="eventId"]').value ?? "";
-const notice = document.querySelector("#pause");
-const events = new EventSource("/annahme/status");
-events.onmessage = event => {
-  const { eventId, paused } = JSON.parse(event.data);
-  if (eventId !== currentId) {
-    events.close();
-    location.replace("/wunsch");
-    return;
-  }
-  if (!form) return;
-  notice.hidden = !paused;
-  form.querySelector("button").disabled = paused;
-  if (!paused) form.hidden = false;
-};`;
-
-interface Intake { eventId: string; paused: boolean }
-
-function guest({ eventId, paused }: Intake, form = new URLSearchParams(), error = "") {
+function guest(state: Intake, form = new URLSearchParams(), error = "") {
+  const { eventId, paused } = state;
   if (!eventId) return page("Musikwunsch", `<section><h1>Keine aktive Veranstaltung</h1>
     <p>Hier kannst du dir Musik wünschen, sobald der DJ die Veranstaltung startet.</p>
     <a href="/wunsch">Erneut prüfen</a></section>`, "/annahme.js");
@@ -39,7 +21,7 @@ function guest({ eventId, paused }: Intake, form = new URLSearchParams(), error 
     ${error ? '<p class="error" role="alert">' + escapeHtml(error) + '</p>' : ''}
     <label for="title">Titel</label><input id="title" name="title" required maxlength="200" value="${value("title")}">
     <label for="artist">Interpret</label><input id="artist" name="artist" required maxlength="200" value="${value("artist")}">
-    <button class="submit"${paused ? " disabled" : ""}>Wunsch senden</button></form></section>`, "/annahme.js");
+    <button class="submit"${paused ? " disabled" : ""}>Wunsch senden</button></form></section>${personal(state)}`, "/annahme.js");
 }
 
 startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req, res) => {
@@ -52,8 +34,22 @@ startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req,
   }
   if (req.method === "GET" && req.url === "/annahme.js") return reply(res, 200, submissionScript, "text/javascript");
   if (req.method === "GET" && req.url === "/annahme/status") return relayEvents(res, "/submissions/events");
-  if (req.method === "GET" && req.url === "/wunsch") {
-    const state: Intake = JSON.parse(await callCore("/submissions"));
+  const visitor = readGuest(req);
+  if (req.method === "GET" && req.url === "/wunsch/aktuell") {
+    return relayEvents(res, "/submissions/events", visitor?.hash);
+  }
+  async function load(): Promise<Intake> {
+    return JSON.parse(await callCore("/submissions", "GET", undefined, visitor?.hash));
+  }
+  if (req.method === "GET" && (req.url === "/wunsch" || req.url === "/wunsch/bestaetigt")) {
+    const state = await load();
+    if (state.eventId) setGuest(res, forEvent(visitor, state.eventId));
+    else if (visitor) setGuest(res);
+    if (req.url === "/wunsch/bestaetigt" && state.eventId) {
+      return reply(res, 200, page("Deine Musikwünsche", `${personal(state, true)}
+        <section>${state.wishes?.length ? "" : "<p>Für die persönliche Anzeige sind Cookies im selben Browser erforderlich.</p>"}
+        <a class="action" href="/wunsch">Weiteren Wunsch senden</a></section>`, "/annahme.js"), "text/html");
+    }
     return reply(res, 200, guest(state), "text/html");
   }
   if (req.method === "POST" && (req.url === "/wunsch" || req.url === "/tisch/1")) {
@@ -61,24 +57,22 @@ startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req,
     const eventId = form.get("eventId") ?? "";
     try {
       const fields = songFields(form);
-      await callCore("/requests", "POST", new URLSearchParams({ ...fields, eventId }));
+      const owner = forEvent(visitor, eventId);
+      await callCore("/requests", "POST", new URLSearchParams({ ...fields, eventId }), owner.hash);
+      setGuest(res, owner);
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
-      if (error.status === 412 || !eventId) {
+      const state = await load();
+      if (error.status === 412 || !eventId || eventId !== state.eventId) {
         return reply(res, 412, page("Veranstaltung gewechselt", `<section><h1>Wunsch nicht gesendet</h1>
           <p>Das Formular gehört zu keiner aktiven Veranstaltung mehr.</p>
           <a class="action" href="/wunsch">Gastseite neu öffnen</a></section>`), "text/html");
       }
       const paused = error.status === 409;
       const message = paused ? "Dein Wunsch wurde nicht gesendet. Sende ihn nach der Pause erneut." : error.message;
-      return reply(res, error.status, guest({ eventId, paused }, form, message), "text/html");
+      return reply(res, error.status, guest(state, form, message), "text/html");
     }
     return redirect(res, "/wunsch/bestaetigt");
-  }
-  if (req.method === "GET" && req.url === "/wunsch/bestaetigt") {
-    return reply(res, 200, page("Wunsch angekommen", `<section><h1>Wunsch angekommen.</h1>
-      <p>Der DJ sieht deinen Song jetzt in der Wunschliste.</p>
-      <a class="action" href="/wunsch">Weiteren Wunsch senden</a></section>`), "text/html");
   }
   reply(res, 404, "Nicht gefunden.");
 });

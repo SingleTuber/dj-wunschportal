@@ -15,17 +15,21 @@ export function openPortal() {
   const store = createMusicRequestStore(db);
   const events = createEventStore(db, process.env.MWP_EVENT_ID?.trim() || undefined);
   const listeners = new Set<ServerResponse>();
-  const guestListeners = new Set<ServerResponse>();
+  const guestListeners = new Map<ServerResponse, string | undefined>();
 
-  function submissionState() {
+  function submissionState(guestHash?: string) {
     const event = events.current();
-    return JSON.stringify({ eventId: event?.id ?? "", paused: event ? store.isPaused(event.id) : false });
+    return JSON.stringify({
+      eventId: event?.id ?? "", paused: event ? store.isPaused(event.id) : false,
+      wishes: guestHash && event ? store.forGuest(event.id, guestHash) : undefined
+    });
   }
-  function notify(intakeChanged = false) {
+  function notify(intakeChanged = false, guestHash?: string) {
     for (const listener of listeners) listener.write("data: changed\n\n");
-    if (intakeChanged) {
-      const message = "data: " + submissionState() + "\n\n";
-      for (const listener of guestListeners) listener.write(message);
+    for (const [listener, owner] of guestListeners) {
+      if (intakeChanged || (guestHash && guestHash === owner)) {
+        listener.write("data: " + submissionState(owner) + "\n\n");
+      }
     }
   }
   function stale() {
@@ -36,13 +40,15 @@ export function openPortal() {
     close() {
       for (const listener of listeners) listener.end();
       listeners.clear();
-      for (const listener of guestListeners) listener.end();
+      for (const listener of guestListeners.keys()) listener.end();
       guestListeners.clear();
       db.close();
     },
     async route(req: IncomingMessage, res: ServerResponse) {
+      const hash = req.headers["x-guest-hash"];
+      const guestHash = typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash) ? hash : undefined;
       if (req.method === "GET" && req.url === "/submissions") {
-        return reply(res, 200, submissionState(), "application/json");
+        return reply(res, 200, submissionState(guestHash), "application/json");
       }
       if (req.method === "POST" && req.url === "/event/start") {
         const form = await readForm(req);
@@ -76,39 +82,41 @@ export function openPortal() {
         const form = await readForm(req);
         const fields = songFields(form);
         const eventId = form.get("eventId") ?? "";
-        const result = events.withActive(eventId, () => store.add({ ...fields, eventId }));
+        const result = events.withActive(eventId, () => store.add({ ...fields, eventId, guestHash }));
         if (result === undefined) throw stale();
         if (result === null) throw new HttpError(409, "Die Wunschannahme ist pausiert.");
-        if (result === "open") throw new HttpError(422, "Dieser Song steht schon auf der Wunschliste.");
+        if (result === "open") throw new HttpError(422, "Dieser Song wurde für diese Veranstaltung schon eingereicht.");
         if (result === "played") throw new HttpError(422, "Der DJ hat diesen Song bei dieser Veranstaltung schon gespielt.");
-        notify();
+        notify(false, guestHash);
         return reply(res, 201, JSON.stringify({ id: result }), "application/json");
       }
       if (req.method === "GET" && req.url === "/requests") {
         const event = events.current();
         const list = event && {
           event, paused: store.isPaused(event.id),
-          open: store.listForEvent(event.id, false), played: store.listForEvent(event.id, true)
+          ...store.forDj(event.id)
         };
         return reply(res, 200, JSON.stringify(list), "application/json");
       }
       if (req.method === "GET" && (req.url === "/events" || req.url === "/submissions/events")) {
         const guest = req.url === "/submissions/events";
-        const subscribers = guest ? guestListeners : listeners;
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-        res.write("data: " + (guest ? submissionState() : "ready") + "\n\n");
-        subscribers.add(res);
-        res.once("close", () => subscribers.delete(res));
+        res.write("data: " + (guest ? submissionState(guestHash) : "ready") + "\n\n");
+        if (guest) guestListeners.set(res, guestHash);
+        else listeners.add(res);
+        res.once("close", () => guest ? guestListeners.delete(res) : listeners.delete(res));
         return;
       }
-      const match = /^\/requests\/([1-9]\d*)\/played$/.exec(req.url ?? "");
+      const match = /^\/requests\/([1-9]\d*)\/(reserved|played|rejected)$/.exec(req.url ?? "");
       if (req.method === "POST" && match) {
         const id = Number(match[1]);
         const eventId = (await readForm(req)).get("eventId") ?? "";
-        const result = events.withActive(eventId, () => Number.isSafeInteger(id) && store.markPlayed(eventId, id));
+        const status = match[2] as "reserved" | "played" | "rejected";
+        const result = events.withActive(eventId, () => Number.isSafeInteger(id) && store.changeStatus(eventId, id, status));
         if (result === undefined) throw stale();
         if (!result) throw new HttpError(404, "Dieser Wunsch gehört nicht zur aktiven Veranstaltung.");
-        notify();
+        if (result === "conflict") throw new HttpError(409, "Dieser Wunsch wurde bereits gespielt oder abgelehnt.");
+        if (result.changed) notify(false, result.guestHash);
         res.writeHead(204).end();
         return;
       }

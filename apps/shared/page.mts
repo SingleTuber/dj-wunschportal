@@ -20,6 +20,10 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #e6ff
 .submit{margin-top:1.4rem}a{color:#b8ed99}ul{padding:0;list-style:none}li,.row{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}
 li{border-top:1px solid #394548;padding:.85rem 0}li div{min-width:0;flex:1 1 11rem;overflow-wrap:anywhere}
 li strong{display:block}.quiet{padding:.55rem .8rem;font-size:.95rem;background:#35433e;color:#eff4ed}
+li .actions{display:flex;flex:0 1 auto;flex-wrap:wrap;gap:.45rem}
+.actions .ablehnen,.rejected{color:#ffb99f}.played,.actions .gespielt{color:#b8ed99}
+.reserved{color:#ffe1a3}.received{color:#9edbff}
+#mine li b{display:inline-block;margin:.35rem .35rem 0 0}#mine li span{color:#c3cec7}
 details{margin-top:1.5rem}summary{cursor:pointer}.error{color:#ffc7ac}
 .intake{padding:.9rem 0;border-block:1px solid #394548;margin-bottom:1.3rem}
 .pause{color:#ffe1a3}button:disabled{opacity:.55;cursor:default}

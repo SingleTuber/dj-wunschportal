@@ -31,8 +31,8 @@ export async function callCore(path: string, method = "GET", form?: URLSearchPar
   }
 }
 
-export function relayEvents(res: ServerResponse) {
-  const req = request({ socketPath: endpoint(), path: "/events", agent: false }, stream => {
+export function relayEvents(res: ServerResponse, path: "/events" | "/submissions/events" = "/events") {
+  const req = request({ socketPath: endpoint(), path, agent: false }, stream => {
     if (stream.statusCode !== 200) { stream.resume(); res.writeHead(503).end(); return; }
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     stream.on("error", () => res.end());

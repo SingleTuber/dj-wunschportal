@@ -96,3 +96,96 @@ test("Vorhandene Daten übernehmen und Spielstatus je Veranstaltung speichern", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("DJ pausiert und öffnet die Annahme am selben Tischlink", { timeout: 20000 }, async t => {
+  const core = await start(t, "core", { MWP_DB_PATH: ":memory:" });
+  const env = { MWP_CORE_ENDPOINT: core.endpoint, MWP_GATEWAY_PORT: "0", MWP_ADMIN_PORT: "0" };
+  const guest = "http://127.0.0.1:" + (await start(t, "gateway", env)).port;
+  const admin = "http://127.0.0.1:" + (await start(t, "admin", env)).port;
+  const table = guest + "/tisch/1";
+  const pause = admin + "/annahme/pausieren";
+  const resume = admin + "/annahme/oeffnen";
+  const song = { title: "Licht & Ton", artist: "Band" };
+  function post(url, body = {}, origin = new URL(url).origin) {
+    return fetch(url, { method: "POST", headers: { origin }, body: new URLSearchParams(body),
+      redirect: "manual", signal: AbortSignal.timeout(5000) });
+  }
+
+  const stream = await fetch(guest + "/annahme/status", { signal: AbortSignal.timeout(12000) });
+  const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+  t.after(() => reader.cancel());
+  let pending = "";
+  async function nextState() {
+    while (!pending.includes("\n\n")) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      pending += value;
+    }
+    const end = pending.indexOf("\n\n");
+    const frame = pending.slice(0, end);
+    pending = pending.slice(end + 2);
+    return frame;
+  }
+  assert.equal(await nextState(), "data: open");
+  assert.match(await (await fetch(table)).text(), /<button class="submit">/);
+  assert.equal((await post(table, song)).status, 303);
+  assert.equal((await post(guest + "/annahme/pausieren")).status, 404);
+  assert.equal((await post(pause, {}, guest)).status, 403);
+  assert.equal((await post(pause)).status, 303);
+  assert.equal(await nextState(), "data: paused");
+  assert.equal((await post(pause)).status, 303);
+  const closed = await (await fetch(table)).text();
+  assert.match(closed, /id="pause">/);
+  assert.match(closed, /action="\/tisch\/1" hidden/);
+  const rejected = await post(table, song);
+  assert.equal(rejected.status, 409);
+  const draft = await rejected.text();
+  assert.match(draft, /value="Licht &amp; Ton"/);
+  assert.match(draft, /value="Band"/);
+  assert.match(draft, /<button class="submit" disabled>/);
+  const dj = await (await fetch(admin + "/")).text();
+  assert.match(dj, /Offen \(1\)/);
+  assert.match(dj, /Wunschannahme pausiert/);
+  const action = dj.match(/action="(\/wuensche\/\d+\/gespielt)"/)[1];
+  assert.equal((await post(admin + action)).status, 303);
+  assert.equal((await post(guest + "/annahme/oeffnen")).status, 404);
+  assert.equal((await post(resume, {}, guest)).status, 403);
+  assert.equal((await post(table, song)).status, 409);
+  assert.equal((await post(resume)).status, 303);
+  assert.equal(await nextState(), "data: open");
+  assert.equal((await post(resume)).status, 303);
+  assert.equal((await post(table, song)).status, 303);
+  const final = await (await fetch(admin + "/")).text();
+  assert.match(final, /Wunschannahme offen/);
+  assert.match(final, /Offen \(1\)/);
+  assert.match(final, /Gespielt \(1\)/);
+});
+
+test("Pause übersteht erneutes Öffnen und gilt nur für die gewählte Veranstaltung", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mwp-pause-"));
+  const file = join(dir, "test.sqlite");
+  let db;
+  try {
+    db = new DatabaseSync(file);
+    const store = createMusicRequestStore(db);
+    assert.equal(store.isPaused("a"), false);
+    assert.equal(store.setPaused("a", true), true);
+    assert.equal(store.setPaused("a", true), false);
+    db.close();
+    db = undefined;
+    db = new DatabaseSync(file);
+    const reopened = createMusicRequestStore(db);
+    const song = { tableId: "tisch-1", title: "Takt", artist: "Test" };
+    assert.equal(reopened.isPaused("a"), true);
+    assert.equal(reopened.isPaused("b"), false);
+    assert.equal(typeof reopened.add({ ...song, eventId: "b" }), "number");
+    assert.equal(reopened.add({ ...song, eventId: "a" }), null);
+    assert.deepEqual(reopened.listForEvent("a"), []);
+    assert.equal(reopened.setPaused("a", false), true);
+    assert.equal(reopened.setPaused("a", false), false);
+    assert.equal(typeof reopened.add({ ...song, eventId: "a" }), "number");
+  } finally {
+    db?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

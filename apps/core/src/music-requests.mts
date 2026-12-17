@@ -29,8 +29,14 @@ export function createMusicRequestStore(db: DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS played_music_requests (
       request_id INTEGER PRIMARY KEY REFERENCES music_requests(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS paused_submissions (
+      event_id TEXT PRIMARY KEY NOT NULL
     )
   `)
+  const paused = db.prepare('SELECT 1 FROM paused_submissions WHERE event_id = ?')
+  const pause = db.prepare('INSERT OR IGNORE INTO paused_submissions (event_id) VALUES (?)')
+  const resume = db.prepare('DELETE FROM paused_submissions WHERE event_id = ?')
   const mark = db.prepare(`
     INSERT OR IGNORE INTO played_music_requests (request_id)
     SELECT id FROM music_requests WHERE event_id = ? AND id = ?
@@ -38,7 +44,8 @@ export function createMusicRequestStore(db: DatabaseSync) {
   const exists = db.prepare('SELECT 1 FROM music_requests WHERE event_id = ? AND id = ?')
   const insert = db.prepare(`
     INSERT INTO music_requests (event_id, table_id, title, artist)
-    VALUES (?, ?, ?, ?)
+    SELECT ?, ?, ?, ?
+    WHERE NOT EXISTS (SELECT 1 FROM paused_submissions WHERE event_id = ?)
   `)
   const list = db.prepare(`
     SELECT id, event_id AS eventId, table_id AS tableId, title, artist
@@ -48,14 +55,24 @@ export function createMusicRequestStore(db: DatabaseSync) {
   `)
 
   return {
+    isPaused(eventId: string) {
+      return paused.get(eventId) !== undefined
+    },
+    setPaused(eventId: string, value: boolean) {
+      const statement = value ? pause : resume
+      return statement.run(eventId).changes !== 0
+    },
     add(request: NewMusicRequest) {
+      const eventId = required(request.eventId, 'Veranstaltung')
+      // Check and insert in one statement, even for forms opened before the pause.
       const row = insert.run(
-        required(request.eventId, 'Veranstaltung'),
+        eventId,
         required(request.tableId, 'Tisch'),
         required(request.title, 'Titel'),
-        required(request.artist, 'Interpret')
+        required(request.artist, 'Interpret'),
+        eventId
       )
-      return Number(row.lastInsertRowid)
+      return row.changes === 0 ? null : Number(row.lastInsertRowid)
     },
     markPlayed(eventId: string, id: number) {
       if (mark.run(eventId, id).changes) return true

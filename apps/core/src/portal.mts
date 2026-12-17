@@ -13,6 +13,10 @@ export function openPortal() {
   const event = process.env.MWP_EVENT_ID?.trim() || "Lokale Veranstaltung";
   const store = createMusicRequestStore(db);
   const listeners = new Set<ServerResponse>();
+  const guestListeners = new Set<ServerResponse>();
+  function submissionState() {
+    return store.isPaused(event) ? "paused" : "open";
+  }
   function notify() {
     for (const listener of listeners) listener.write("data: changed\n\n");
   }
@@ -21,24 +25,45 @@ export function openPortal() {
     close() {
       for (const listener of listeners) listener.end();
       listeners.clear();
+      for (const listener of guestListeners) listener.end();
+      guestListeners.clear();
       db.close();
     },
     async route(req: IncomingMessage, res: ServerResponse) {
+      if (req.method === "GET" && req.url === "/submissions") {
+        return reply(res, 200, submissionState());
+      }
+      if (req.method === "POST" && (req.url === "/submissions/pause" || req.url === "/submissions/resume")) {
+        const paused = req.url === "/submissions/pause";
+        if (store.setPaused(event, paused)) {
+          notify();
+          const message = "data: " + submissionState() + "\n\n";
+          for (const listener of guestListeners) listener.write(message);
+        }
+        res.writeHead(204).end();
+        return;
+      }
       if (req.method === "POST" && req.url === "/tables/1/requests") {
         const fields = songFields(await readForm(req));
         const id = store.add({ ...fields, eventId: event, tableId: "tisch-1" });
+        if (id === null) throw new HttpError(409, "Die Wunschannahme ist pausiert.");
         notify();
         return reply(res, 201, JSON.stringify({ id }), "application/json");
       }
       if (req.method === "GET" && req.url === "/requests") {
-        const list = { event, open: store.listForEvent(event, false), played: store.listForEvent(event, true) };
+        const list = {
+          event, paused: store.isPaused(event),
+          open: store.listForEvent(event, false), played: store.listForEvent(event, true)
+        };
         return reply(res, 200, JSON.stringify(list), "application/json");
       }
-      if (req.method === "GET" && req.url === "/events") {
+      if (req.method === "GET" && (req.url === "/events" || req.url === "/submissions/events")) {
+        const guest = req.url === "/submissions/events";
+        const subscribers = guest ? guestListeners : listeners;
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-        res.write("data: ready\n\n");
-        listeners.add(res);
-        res.once("close", () => listeners.delete(res));
+        res.write("data: " + (guest ? submissionState() : "ready") + "\n\n");
+        subscribers.add(res);
+        res.once("close", () => subscribers.delete(res));
         return;
       }
       const match = /^\/requests\/([1-9]\d*)\/played$/.exec(req.url ?? "");

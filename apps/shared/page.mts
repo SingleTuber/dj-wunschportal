@@ -3,7 +3,7 @@ export function escapeHtml(value: string) {
     .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
-export function page(title: string, content: string, live = false) {
+export function page(title: string, content: string, script?: "/liste.js" | "/annahme.js") {
   return `<!doctype html><html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} · DJ-Wunschportal</title>
 <style>
@@ -21,6 +21,8 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #e6ff
 li{border-top:1px solid #394548;padding:.85rem 0}li div{min-width:0;flex:1 1 11rem;overflow-wrap:anywhere}
 li strong,li small{display:block}small{color:#c3cec7}.quiet{padding:.55rem .8rem;font-size:.95rem;background:#35433e;color:#eff4ed}
 details{margin-top:1.5rem}summary{cursor:pointer}.error{color:#ffc7ac}
+.intake{padding:.9rem 0;border-block:1px solid #394548;margin-bottom:1.3rem}
+.pause{color:#ffe1a3}button:disabled{opacity:.55;cursor:default}
 </style></head><body><main><header><i aria-hidden="true"></i>DJ-Wunschportal</header>${content}</main>
-${live ? '<script src="/liste.js" defer></script>' : ''}</body></html>`;
+${script ? '<script src="' + script + '" defer></script>' : ''}</body></html>`;
 }

@@ -44,8 +44,9 @@ async function start(service, extra = {}) {
 try {
   const { endpoint } = await start("core");
   const extra = { MWP_CORE_ENDPOINT: endpoint };
-  const [gateway, admin] = await Promise.all([start("gateway", extra), start("admin", extra)]);
-  console.log("Gast: http://127.0.0.1:" + gateway.port + "/tisch/1");
+  const gateway = await start("gateway", extra);
+  const admin = await start("admin", { ...extra, MWP_GATEWAY_PORT: String(gateway.port) });
+  console.log("Gast: http://127.0.0.1:" + gateway.port + "/wunsch");
   console.log("DJ:   http://127.0.0.1:" + admin.port + "/");
   console.log("Beenden mit Strg+C");
 } catch (error) {

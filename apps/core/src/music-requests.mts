@@ -3,7 +3,6 @@ import { transaction } from './events.mjs'
 
 interface NewMusicRequest {
   eventId: string
-  tableId: string
   title: string
   artist: string
 }
@@ -24,7 +23,6 @@ export function createMusicRequestStore(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS music_requests (
       id INTEGER PRIMARY KEY,
       event_id TEXT NOT NULL,
-      table_id TEXT NOT NULL,
       title TEXT NOT NULL,
       artist TEXT NOT NULL
     )
@@ -55,12 +53,13 @@ export function createMusicRequestStore(db: DatabaseSync) {
     SELECT id FROM music_requests WHERE event_id = ? AND id = ?
   `)
   const exists = db.prepare('SELECT 1 FROM music_requests WHERE event_id = ? AND id = ?')
-  const insert = db.prepare(`
-    INSERT INTO music_requests (event_id, table_id, title, artist)
-    VALUES (?, ?, ?, ?)
-  `)
+  // Older databases require a value in table_id. Leave it empty for shared requests.
+  const legacy = db.prepare("PRAGMA table_info(music_requests)").all().some(column => column.name === 'table_id')
+  const insert = db.prepare(legacy
+    ? "INSERT INTO music_requests (event_id, table_id, title, artist) VALUES (?, '', ?, ?)"
+    : "INSERT INTO music_requests (event_id, title, artist) VALUES (?, ?, ?)")
   const list = db.prepare(`
-    SELECT id, event_id AS eventId, table_id AS tableId, title, artist
+    SELECT id, event_id AS eventId, title, artist
     FROM music_requests LEFT JOIN played_music_requests ON request_id = id
     WHERE event_id = ? AND (? IS NULL OR (request_id IS NOT NULL) = ?)
     ORDER BY id
@@ -76,14 +75,13 @@ export function createMusicRequestStore(db: DatabaseSync) {
     },
     add(request: NewMusicRequest) {
       const eventId = required(request.eventId, 'Veranstaltung')
-      const tableId = required(request.tableId, 'Tisch')
       const title = required(request.title, 'Titel')
       const artist = required(request.artist, 'Interpret')
       // Serialize the pause check, duplicate check and write across connections.
       return transaction(db, () => {
         if (paused.get(eventId)) return null
         const played = duplicate.get(eventId, songKey(title), songKey(artist))?.played
-        if (played === null) return Number(insert.run(eventId, tableId, title, artist).lastInsertRowid)
+        if (played === null) return Number(insert.run(eventId, title, artist).lastInsertRowid)
         return played === 1 ? 'played' : 'open'
       })
     },

@@ -1,9 +1,10 @@
+import { guestCode, guestCodePage } from "./guest-code.mjs";
 import { startHealthServer } from "../../shared/health-server.mjs";
 import { callCore, relayEvents } from "../../shared/core-client.mjs";
 import { escapeHtml, page } from "../../shared/page.mjs";
 import { checkLocalRequest, HttpError, readForm, redirect, reply } from "../../shared/portal-http.mjs";
 
-interface Song { id: number; title: string; artist: string; tableId: string }
+interface Song { id: number; title: string; artist: string }
 interface DjList { event: { id: string; name: string }; paused: boolean; open: Song[]; played: Song[] }
 
 function eventField(id: string) {
@@ -12,16 +13,14 @@ function eventField(id: string) {
 
 function items(songs: Song[], eventId?: string) {
   return songs.map(song => {
-    const table = song.tableId === "tisch-1" ? "Tisch 1" : escapeHtml(song.tableId);
-    return `<li><div><strong>${escapeHtml(song.title)}</strong>${escapeHtml(song.artist)}
-      <small>${table}</small></div>${eventId ? `<form method="post" action="/wuensche/${song.id}/gespielt">
+    return `<li><div><strong>${escapeHtml(song.title)}</strong>${escapeHtml(song.artist)}</div>${eventId ? `<form method="post" action="/wuensche/${song.id}/gespielt">
       ${eventField(eventId)}<button class="quiet">Als gespielt markieren</button></form>` : ""}</li>`;
   }).join("");
 }
 
 function panel(list: DjList | null) {
   if (!list) return `<h1>Veranstaltung starten</h1>
-    <p>Mit dem Start öffnest du die Wunschannahme für Tisch 1.</p>
+    <p>Mit dem Start öffnest du die Wunschannahme für alle Gäste.</p>
     <form method="post" action="/veranstaltung/starten">
       <label for="name">Name der Veranstaltung</label>
       <input id="name" name="name" required maxlength="100" autocomplete="off">
@@ -47,7 +46,7 @@ function confirmation(list: DjList) {
     <strong>${escapeHtml(list.event.name)}</strong>
     <p>Offen (${list.open.length}) · Gespielt (${list.played.length})</p>
     <p>Alle Wünsche dieser Veranstaltung, auch neu eingehende, und ihr Spielstatus werden endgültig gelöscht.
-    Der Tischlink bleibt für die nächste Veranstaltung gültig.</p>
+    Der gemeinsame QR-Code bleibt für die nächste Veranstaltung gültig.</p>
     <form class="row" method="post" action="/veranstaltung/beenden">
       ${eventField(list.event.id)}
       <a href="/">Abbrechen</a>
@@ -85,10 +84,17 @@ async function loadList(): Promise<DjList | null> {
 
 startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res) => {
   checkLocalRequest(req);
+  if (req.method === "GET" && req.url === "/qr") {
+    return reply(res, 200, guestCodePage(), "text/html");
+  }
+  if (req.method === "GET" && req.url === "/gastlink.svg") {
+    res.setHeader("Content-Disposition", 'attachment; filename="Musikwunsch.svg"');
+    return reply(res, 200, guestCode().svg, "image/svg+xml");
+  }
   if (req.method === "GET" && (req.url === "/" || req.url === "/liste")) {
     const html = panel(await loadList());
     return reply(res, 200, req.url === "/liste" ? html :
-      page("DJ-Liste", '<section id="wishes">' + html + '</section>', "/liste.js"), "text/html");
+      page("DJ-Liste", '<nav><a href="/qr">QR-Code für Gäste</a></nav><section id="wishes">' + html + '</section>', "/liste.js"), "text/html");
   }
   if (req.method === "GET" && req.url === "/liste.js") return reply(res, 200, liveScript, "text/javascript");
   if (req.method === "GET" && req.url === "/ereignisse") return relayEvents(res);

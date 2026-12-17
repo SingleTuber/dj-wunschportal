@@ -72,11 +72,11 @@ export function openPortal() {
         res.writeHead(204).end();
         return;
       }
-      if (req.method === "POST" && req.url === "/tables/1/requests") {
+      if (req.method === "POST" && (req.url === "/requests" || req.url === "/tables/1/requests")) {
         const form = await readForm(req);
         const fields = songFields(form);
         const eventId = form.get("eventId") ?? "";
-        const result = events.withActive(eventId, () => store.add({ ...fields, eventId, tableId: "tisch-1" }));
+        const result = events.withActive(eventId, () => store.add({ ...fields, eventId }));
         if (result === undefined) throw stale();
         if (result === null) throw new HttpError(409, "Die Wunschannahme ist pausiert.");
         if (result === "open") throw new HttpError(422, "Dieser Song steht schon auf der Wunschliste.");

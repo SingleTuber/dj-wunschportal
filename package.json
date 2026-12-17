@@ -7,6 +7,9 @@
     "node": "24.21.0",
     "npm": "11.19.0"
   },
+  "dependencies": {
+    "qrcode-terminal": "0.12.0"
+  },
   "devDependencies": {
     "@types/node": "24.19.5",
     "typescript": "7.0.2"

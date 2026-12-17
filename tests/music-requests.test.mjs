@@ -7,12 +7,11 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { createMusicRequestStore } from '../dist/core/src/music-requests.mjs'
 
-test('Wunsch von Tisch 1 bleibt nach Wiedereroeffnen nur im eigenen Event sichtbar', () => {
+test('Musikwunsch bleibt nach Wiedereroeffnen nur im eigenen Event sichtbar', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mwp-core-'))
   const file = join(dir, 'test.sqlite')
   const request = {
     eventId: 'event-a',
-    tableId: 'tisch-1',
     title: 'Testlied',
     artist: 'Testband'
   }
@@ -35,14 +34,14 @@ test('Wunsch von Tisch 1 bleibt nach Wiedereroeffnen nur im eigenen Event sichtb
   }
 })
 
-test('Titel und Interpret zählen pro Veranstaltung über alle Tische hinweg', () => {
+test('Titel und Interpret zählen pro Veranstaltung für alle Gäste', () => {
   const db = new DatabaseSync(':memory:')
   try {
     const store = createMusicRequestStore(db)
-    const song = { eventId: 'a', tableId: 'tisch-1', title: 'Über den Wolken', artist: 'Reinhard Mey' }
+    const song = { eventId: 'a', title: 'Über den Wolken', artist: 'Reinhard Mey' }
     const id = store.add(song)
     assert.equal(typeof id, 'number')
-    const variant = { ...song, tableId: 'tisch-2', title: ' U\u0308BER  den Wolken ', artist: ' reinhard\u00a0MEY ' }
+    const variant = { ...song, title: ' U\u0308BER  den Wolken ', artist: ' reinhard\u00a0MEY ' }
     assert.equal(store.add(variant), 'open')
     assert.deepEqual(store.listForEvent('a'), [{ id, ...song }])
     assert.equal(store.markPlayed('a', id), true)
@@ -66,15 +65,19 @@ test('Bestehende Mehrfacheinträge bleiben erhalten, gespielt hat Vorrang', () =
       INSERT INTO music_requests VALUES (1, 'a', 'tisch-1', 'Test', 'Band'), (2, 'a', 'tisch-2', 'TEST', 'band');
       CREATE TABLE played_music_requests (request_id INTEGER PRIMARY KEY);
       INSERT INTO played_music_requests VALUES (1)`)
-    const song = { eventId: 'a', tableId: 'tisch-3', title: 'Test', artist: 'Band' }
+    const song = { eventId: 'a', title: 'Test', artist: 'Band' }
     const store = createMusicRequestStore(db)
     assert.equal(store.add(song), 'played')
+    const newId = store.add({ ...song, title: 'Neuer Wunsch' })
+    assert.equal(db.prepare('SELECT table_id FROM music_requests WHERE id = ?').get(newId).table_id, '')
+    assert.equal(db.prepare('SELECT table_id FROM music_requests WHERE id = 1').get().table_id, 'tisch-1')
+    assert.ok(store.listForEvent('a').every(row => !('tableId' in row)))
     db.close()
     db = undefined
     db = new DatabaseSync(file)
     const reopened = createMusicRequestStore(db)
     assert.equal(reopened.add(song), 'played')
-    assert.equal(reopened.listForEvent('a').length, 2)
+    assert.equal(reopened.listForEvent('a').length, 3)
     assert.equal(reopened.listForEvent('a', true).length, 1)
   } finally {
     db?.close()
@@ -90,7 +93,7 @@ test('Übernahme, Neustart und atomare Bereinigung einer Veranstaltung', () => {
     db = new DatabaseSync(file)
     const legacy = createMusicRequestStore(db)
     const eventId = 'Lokale Veranstaltung'
-    const song = { eventId, tableId: 'tisch-1', title: 'Alt', artist: 'Band' }
+    const song = { eventId, title: 'Alt', artist: 'Band' }
     const id = legacy.add(song)
     legacy.markPlayed(eventId, id)
     legacy.add({ ...song, title: 'Offen' })

@@ -33,3 +33,50 @@ test('Wunsch von Tisch 1 bleibt nach Wiedereroeffnen nur im eigenen Event sichtb
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Titel und Interpret zählen pro Veranstaltung über alle Tische hinweg', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    const store = createMusicRequestStore(db)
+    const song = { eventId: 'a', tableId: 'tisch-1', title: 'Über den Wolken', artist: 'Reinhard Mey' }
+    const id = store.add(song)
+    assert.equal(typeof id, 'number')
+    const variant = { ...song, tableId: 'tisch-2', title: ' U\u0308BER  den Wolken ', artist: ' reinhard\u00a0MEY ' }
+    assert.equal(store.add(variant), 'open')
+    assert.deepEqual(store.listForEvent('a'), [{ id, ...song }])
+    assert.equal(store.markPlayed('a', id), true)
+    assert.equal(store.add(variant), 'played')
+    assert.equal(typeof store.add({ ...variant, eventId: 'b' }), 'number')
+    assert.equal(typeof store.add({ ...song, artist: 'Andere Band' }), 'number')
+    assert.equal(typeof store.add({ ...song, title: 'Über den Wolken (Live)' }), 'number')
+  } finally {
+    db.close()
+  }
+})
+
+test('Bestehende Mehrfacheinträge bleiben erhalten, gespielt hat Vorrang', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mwp-legacy-'))
+  const file = join(dir, 'test.sqlite')
+  let db
+  try {
+    db = new DatabaseSync(file)
+    db.exec(`CREATE TABLE music_requests (id INTEGER PRIMARY KEY, event_id TEXT NOT NULL,
+      table_id TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL);
+      INSERT INTO music_requests VALUES (1, 'a', 'tisch-1', 'Test', 'Band'), (2, 'a', 'tisch-2', 'TEST', 'band');
+      CREATE TABLE played_music_requests (request_id INTEGER PRIMARY KEY);
+      INSERT INTO played_music_requests VALUES (1)`)
+    const song = { eventId: 'a', tableId: 'tisch-3', title: 'Test', artist: 'Band' }
+    const store = createMusicRequestStore(db)
+    assert.equal(store.add(song), 'played')
+    db.close()
+    db = undefined
+    db = new DatabaseSync(file)
+    const reopened = createMusicRequestStore(db)
+    assert.equal(reopened.add(song), 'played')
+    assert.equal(reopened.listForEvent('a').length, 2)
+    assert.equal(reopened.listForEvent('a', true).length, 1)
+  } finally {
+    db?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

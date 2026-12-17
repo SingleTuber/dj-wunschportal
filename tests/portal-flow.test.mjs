@@ -154,10 +154,46 @@ test("DJ pausiert und öffnet die Annahme am selben Tischlink", { timeout: 20000
   assert.equal((await post(resume)).status, 303);
   assert.equal(await nextState(), "data: open");
   assert.equal((await post(resume)).status, 303);
-  assert.equal((await post(table, song)).status, 303);
+  const replay = await post(table, song);
+  assert.equal(replay.status, 422);
+  assert.match(await replay.text(), /schon gespielt/);
+  assert.equal((await post(table, { ...song, title: "Neuer Titel" })).status, 303);
   const final = await (await fetch(admin + "/")).text();
   assert.match(final, /Wunschannahme offen/);
   assert.match(final, /Offen \(1\)/);
+  assert.match(final, /Gespielt \(1\)/);
+});
+
+test("Gleichzeitige Wünsche ergeben einen Eintrag und den passenden Hinweis für den Gast", { timeout: 20000 }, async t => {
+  const core = await start(t, "core", { MWP_DB_PATH: ":memory:" });
+  const env = { MWP_CORE_ENDPOINT: core.endpoint, MWP_GATEWAY_PORT: "0", MWP_ADMIN_PORT: "0" };
+  const guest = "http://127.0.0.1:" + (await start(t, "gateway", env)).port;
+  const admin = "http://127.0.0.1:" + (await start(t, "admin", env)).port;
+  function submit(title) {
+    return fetch(guest + "/tisch/1", {
+      method: "POST", headers: { origin: guest }, redirect: "manual",
+      body: new URLSearchParams({ title, artist: "A & B" }), signal: AbortSignal.timeout(5000)
+    });
+  }
+  const responses = await Promise.all([submit("Große Welt"), submit("  GROẞE   WELT "), submit("große welt")]);
+  assert.deepEqual(responses.map(response => response.status).sort(), [303, 422, 422]);
+  for (const response of responses.filter(response => response.status === 422)) {
+    const html = await response.text();
+    assert.match(html, /steht schon auf der Wunschliste/);
+    assert.match(html, /value="A &amp; B"/);
+    assert.match(html, /<button class="submit">/);
+    assert.doesNotMatch(html, /nach der Pause/);
+  }
+  const list = await (await fetch(admin + "/")).text();
+  assert.match(list, /Offen \(1\)/);
+  const action = list.match(/action="(\/wuensche\/\d+\/gespielt)"/)[1];
+  const marked = await fetch(admin + action, { method: "POST", headers: { origin: admin }, redirect: "manual" });
+  assert.equal(marked.status, 303);
+  const again = await submit("große welt");
+  assert.equal(again.status, 422);
+  assert.match(await again.text(), /schon gespielt/);
+  const final = await (await fetch(admin + "/")).text();
+  assert.match(final, /Offen \(0\)/);
   assert.match(final, /Gespielt \(1\)/);
 });
 

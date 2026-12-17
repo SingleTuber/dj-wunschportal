@@ -21,15 +21,58 @@ async function start(t, service, env) {
   return JSON.parse(line);
 }
 
-test("Tischlink, Bestätigung und DJ-Aktion über drei Prozesse", { timeout: 20000 }, async t => {
-  const core = await start(t, "core", { MWP_DB_PATH: ":memory:" });
+async function launch(t, path = ":memory:") {
+  const core = await start(t, "core", { MWP_DB_PATH: path });
   const env = { MWP_CORE_ENDPOINT: core.endpoint, MWP_GATEWAY_PORT: "0", MWP_ADMIN_PORT: "0" };
   const guest = "http://127.0.0.1:" + (await start(t, "gateway", env)).port;
   const admin = "http://127.0.0.1:" + (await start(t, "admin", env)).port;
-  function post(url, body, origin = new URL(url).origin) {
-    return fetch(url, { method: "POST", headers: { origin }, body: new URLSearchParams(body),
-      redirect: "manual", signal: AbortSignal.timeout(5000) });
+  return { guest, admin, table: guest + "/tisch/1" };
+}
+
+function postForm(url, body, origin = new URL(url).origin) {
+  return fetch(url, { method: "POST", headers: { origin }, body: new URLSearchParams(body),
+    redirect: "manual", signal: AbortSignal.timeout(5000) });
+}
+
+async function currentId(table) {
+  const html = await (await fetch(table)).text();
+  const match = html.match(/name="eventId" value="([a-f0-9-]+)"/);
+  assert.ok(match, "Tischformular mit Veranstaltungskennung erwartet");
+  return match[1];
+}
+
+async function watchIntake(t, guest) {
+  const stream = await fetch(guest + "/annahme/status", { signal: AbortSignal.timeout(12000) });
+  const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+  t.after(() => reader.cancel());
+  let pending = "";
+  async function nextState() {
+    while (!pending.includes("\n\n")) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      pending += value;
+    }
+    const end = pending.indexOf("\n\n");
+    const frame = pending.slice(0, end);
+    pending = pending.slice(end + 2);
+    return JSON.parse(frame.slice(6));
   }
+  return nextState;
+}
+
+async function activePortal(t) {
+  const portal = await launch(t);
+  const started = await postForm(portal.admin + "/veranstaltung/starten", { name: "Testabend" });
+  assert.equal(started.status, 303);
+  const eventId = await currentId(portal.table);
+  function post(url, body = {}, origin) {
+    return postForm(url, { ...body, eventId }, origin);
+  }
+  return { ...portal, eventId, post };
+}
+
+test("Tischlink, Bestätigung und DJ-Aktion über drei Prozesse", { timeout: 20000 }, async t => {
+  const { guest, admin, post } = await activePortal(t);
   const guestForm = await fetch(guest + "/tisch/1");
   assert.equal(guestForm.headers.get("referrer-policy"), "same-origin");
   assert.match(await guestForm.text(), /name="artist"/);
@@ -98,41 +141,19 @@ test("Vorhandene Daten übernehmen und Spielstatus je Veranstaltung speichern", 
 });
 
 test("DJ pausiert und öffnet die Annahme am selben Tischlink", { timeout: 20000 }, async t => {
-  const core = await start(t, "core", { MWP_DB_PATH: ":memory:" });
-  const env = { MWP_CORE_ENDPOINT: core.endpoint, MWP_GATEWAY_PORT: "0", MWP_ADMIN_PORT: "0" };
-  const guest = "http://127.0.0.1:" + (await start(t, "gateway", env)).port;
-  const admin = "http://127.0.0.1:" + (await start(t, "admin", env)).port;
-  const table = guest + "/tisch/1";
+  const { guest, admin, post, table, eventId } = await activePortal(t);
   const pause = admin + "/annahme/pausieren";
   const resume = admin + "/annahme/oeffnen";
   const song = { title: "Licht & Ton", artist: "Band" };
-  function post(url, body = {}, origin = new URL(url).origin) {
-    return fetch(url, { method: "POST", headers: { origin }, body: new URLSearchParams(body),
-      redirect: "manual", signal: AbortSignal.timeout(5000) });
-  }
 
-  const stream = await fetch(guest + "/annahme/status", { signal: AbortSignal.timeout(12000) });
-  const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
-  t.after(() => reader.cancel());
-  let pending = "";
-  async function nextState() {
-    while (!pending.includes("\n\n")) {
-      const { value, done } = await reader.read();
-      assert.equal(done, false);
-      pending += value;
-    }
-    const end = pending.indexOf("\n\n");
-    const frame = pending.slice(0, end);
-    pending = pending.slice(end + 2);
-    return frame;
-  }
-  assert.equal(await nextState(), "data: open");
+  const nextState = await watchIntake(t, guest);
+  assert.deepEqual(await nextState(), { eventId, paused: false });
   assert.match(await (await fetch(table)).text(), /<button class="submit">/);
   assert.equal((await post(table, song)).status, 303);
   assert.equal((await post(guest + "/annahme/pausieren")).status, 404);
   assert.equal((await post(pause, {}, guest)).status, 403);
   assert.equal((await post(pause)).status, 303);
-  assert.equal(await nextState(), "data: paused");
+  assert.deepEqual(await nextState(), { eventId, paused: true });
   assert.equal((await post(pause)).status, 303);
   const closed = await (await fetch(table)).text();
   assert.match(closed, /id="pause">/);
@@ -152,7 +173,7 @@ test("DJ pausiert und öffnet die Annahme am selben Tischlink", { timeout: 20000
   assert.equal((await post(resume, {}, guest)).status, 403);
   assert.equal((await post(table, song)).status, 409);
   assert.equal((await post(resume)).status, 303);
-  assert.equal(await nextState(), "data: open");
+  assert.deepEqual(await nextState(), { eventId, paused: false });
   assert.equal((await post(resume)).status, 303);
   const replay = await post(table, song);
   assert.equal(replay.status, 422);
@@ -165,15 +186,9 @@ test("DJ pausiert und öffnet die Annahme am selben Tischlink", { timeout: 20000
 });
 
 test("Gleichzeitige Wünsche ergeben einen Eintrag und den passenden Hinweis für den Gast", { timeout: 20000 }, async t => {
-  const core = await start(t, "core", { MWP_DB_PATH: ":memory:" });
-  const env = { MWP_CORE_ENDPOINT: core.endpoint, MWP_GATEWAY_PORT: "0", MWP_ADMIN_PORT: "0" };
-  const guest = "http://127.0.0.1:" + (await start(t, "gateway", env)).port;
-  const admin = "http://127.0.0.1:" + (await start(t, "admin", env)).port;
+  const { guest, admin, post } = await activePortal(t);
   function submit(title) {
-    return fetch(guest + "/tisch/1", {
-      method: "POST", headers: { origin: guest }, redirect: "manual",
-      body: new URLSearchParams({ title, artist: "A & B" }), signal: AbortSignal.timeout(5000)
-    });
+    return post(guest + "/tisch/1", { title, artist: "A & B" });
   }
   const responses = await Promise.all([submit("Große Welt"), submit("  GROẞE   WELT "), submit("große welt")]);
   assert.deepEqual(responses.map(response => response.status).sort(), [303, 422, 422]);
@@ -187,7 +202,7 @@ test("Gleichzeitige Wünsche ergeben einen Eintrag und den passenden Hinweis fü
   const list = await (await fetch(admin + "/")).text();
   assert.match(list, /Offen \(1\)/);
   const action = list.match(/action="(\/wuensche\/\d+\/gespielt)"/)[1];
-  const marked = await fetch(admin + action, { method: "POST", headers: { origin: admin }, redirect: "manual" });
+  const marked = await post(admin + action);
   assert.equal(marked.status, 303);
   const again = await submit("große welt");
   assert.equal(again.status, 422);
@@ -224,4 +239,89 @@ test("Pause übersteht erneutes Öffnen und gilt nur für die gewählte Veransta
     db?.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Start, bestätigtes Ende und erneuter Start am festen Tischlink", { timeout: 20000 }, async t => {
+  const { guest, admin, table } = await launch(t);
+  const begin = admin + "/veranstaltung/starten";
+  const end = admin + "/veranstaltung/beenden";
+  const song = { title: "Testtitel", artist: "Band" };
+  const name = "Sommerfest <DJ> & Freunde";
+  const nextState = await watchIntake(t, guest);
+  assert.deepEqual(await nextState(), { eventId: "", paused: false });
+  const idle = await (await fetch(table)).text();
+  assert.match(idle, /Keine aktive Veranstaltung/);
+  assert.doesNotMatch(idle, /<form/);
+  assert.equal((await postForm(table, song)).status, 412);
+  assert.equal((await postForm(guest + "/veranstaltung/starten", { name })).status, 404);
+  assert.equal((await postForm(begin, { name }, guest)).status, 403);
+  for (const invalid of ["   ", "a".repeat(101)]) {
+    assert.equal((await postForm(begin, { name: invalid })).status, 400);
+  }
+  const starts = await Promise.all([postForm(begin, { name }), postForm(begin, { name })]);
+  assert.deepEqual(starts.map(response => response.status).sort(), [303, 409]);
+  const eventId = await currentId(table);
+  assert.deepEqual(await nextState(), { eventId, paused: false });
+  assert.equal((await postForm(table, { ...song, eventId })).status, 303);
+  const dj = await (await fetch(admin + "/")).text();
+  assert.match(dj, /Sommerfest &lt;DJ&gt; &amp; Freunde/);
+  const mark = dj.match(/action="(\/wuensche\/\d+\/gespielt)"/)[1];
+  assert.equal((await postForm(admin + mark, { eventId })).status, 303);
+  assert.equal((await postForm(table, { ...song, eventId, title: "Noch offen" })).status, 303);
+  const confirmation = dj.match(/href="(\/veranstaltung\/[a-f0-9-]+\/beenden)"/)[1];
+  const preview = await (await fetch(admin + confirmation)).text();
+  assert.match(preview, /Beenden und Wünsche löschen/);
+  assert.match(preview, /Abbrechen/);
+  assert.match(preview, /Offen \(1\) · Gespielt \(1\)/);
+  assert.equal((await postForm(end, { eventId })).status, 400);
+  const confirmed = { eventId, confirm: "yes" };
+  assert.equal((await postForm(end, confirmed, guest)).status, 403);
+  assert.equal((await postForm(guest + "/veranstaltung/beenden", confirmed)).status, 404);
+  assert.equal(await currentId(table), eventId);
+  assert.equal((await postForm(end, confirmed)).status, 303);
+  assert.deepEqual(await nextState(), { eventId: "", paused: false });
+  assert.match(await (await fetch(table)).text(), /Keine aktive Veranstaltung/);
+  assert.equal((await postForm(table, { ...song, eventId })).status, 412);
+  assert.equal((await postForm(begin, { name })).status, 303);
+  const nextId = await currentId(table);
+  assert.deepEqual(await nextState(), { eventId: nextId, paused: false });
+  assert.notEqual(nextId, eventId);
+  assert.equal((await postForm(table, { ...song, eventId })).status, 412);
+  assert.equal((await postForm(table, { ...song, eventId: nextId })).status, 303);
+  assert.equal((await postForm(admin + mark, { eventId })).status, 412);
+  assert.equal((await postForm(admin + "/annahme/pausieren", { eventId })).status, 412);
+  assert.equal((await postForm(end, confirmed)).status, 412);
+  const next = await (await fetch(admin + "/")).text();
+  assert.match(next, /Wunschannahme offen/);
+  assert.match(next, /Offen \(1\)/);
+  assert.match(next, /Gespielt \(0\)/);
+  assert.doesNotMatch(next, /Noch offen/);
+});
+
+test("Neustart setzt den pausierten Abend fort und erhält das bestätigte Ende", { timeout: 30000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "mwp-restart-"));
+  const file = join(dir, "abend.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let eventId;
+  await t.test("Veranstaltung starten und pausieren", async phase => {
+    const { admin, table } = await launch(phase, file);
+    assert.equal((await postForm(admin + "/veranstaltung/starten", { name: "Freitag" })).status, 303);
+    eventId = await currentId(table);
+    assert.equal((await postForm(table, { eventId, title: "Nachtzug", artist: "Band" })).status, 303);
+    assert.equal((await postForm(admin + "/annahme/pausieren", { eventId })).status, 303);
+  });
+  await t.test("Identität, Pause und Wunsch wiederfinden und Veranstaltung beenden", async phase => {
+    const { admin, table } = await launch(phase, file);
+    assert.equal(await currentId(table), eventId);
+    const list = await (await fetch(admin + "/")).text();
+    assert.match(list, /Freitag/);
+    assert.match(list, /Nachtzug/);
+    assert.match(list, /Wunschannahme pausiert/);
+    assert.equal((await postForm(admin + "/veranstaltung/beenden", { eventId, confirm: "yes" })).status, 303);
+  });
+  await t.test("Tisch bleibt nach dem zweiten Neustart inaktiv", async phase => {
+    const { admin, table } = await launch(phase, file);
+    assert.match(await (await fetch(table)).text(), /Keine aktive Veranstaltung/);
+    assert.match(await (await fetch(admin + "/")).text(), /Veranstaltung starten/);
+  });
 });

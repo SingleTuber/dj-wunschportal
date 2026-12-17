@@ -1,3 +1,4 @@
+import { createEventStore } from "../dist/core/src/events.mjs"
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -75,6 +76,56 @@ test('Bestehende Mehrfacheinträge bleiben erhalten, gespielt hat Vorrang', () =
     assert.equal(reopened.add(song), 'played')
     assert.equal(reopened.listForEvent('a').length, 2)
     assert.equal(reopened.listForEvent('a', true).length, 1)
+  } finally {
+    db?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Übernahme, Neustart und atomare Bereinigung einer Veranstaltung', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mwp-event-'))
+  const file = join(dir, 'test.sqlite')
+  let db
+  try {
+    db = new DatabaseSync(file)
+    const legacy = createMusicRequestStore(db)
+    const eventId = 'Lokale Veranstaltung'
+    const song = { eventId, tableId: 'tisch-1', title: 'Alt', artist: 'Band' }
+    const id = legacy.add(song)
+    legacy.markPlayed(eventId, id)
+    legacy.add({ ...song, title: 'Offen' })
+    legacy.setPaused(eventId, true)
+    legacy.add({ ...song, eventId: 'anderer Bestand' })
+    const events = createEventStore(db)
+    const event = events.current()
+    assert.equal(event.name, eventId)
+    assert.equal(legacy.isPaused(event.id), true)
+    assert.equal(legacy.listForEvent(event.id, true).length, 1)
+    db.close()
+    db = undefined
+    db = new DatabaseSync(file)
+    const store = createMusicRequestStore(db)
+    const resumed = createEventStore(db)
+    assert.deepEqual(resumed.current(), event)
+    assert.equal(store.isPaused(event.id), true)
+    db.exec(`CREATE TEMP TRIGGER fail_end BEFORE DELETE ON active_event
+      BEGIN SELECT RAISE(ABORT, 'Testabbruch'); END`)
+    assert.throws(() => resumed.end(event.id), /Testabbruch/)
+    assert.deepEqual(resumed.current(), event)
+    assert.equal(store.isPaused(event.id), true)
+    assert.equal(store.listForEvent(event.id).length, 2)
+    assert.equal(store.listForEvent(event.id, true).length, 1)
+    db.exec('DROP TRIGGER fail_end')
+    assert.equal(resumed.end(event.id), true)
+    assert.equal(store.listForEvent(event.id).length, 0)
+    assert.equal(store.isPaused(event.id), false)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM played_music_requests').get().n, 0)
+    assert.equal(store.listForEvent('anderer Bestand').length, 1)
+    db.close()
+    db = undefined
+    db = new DatabaseSync(file)
+    createMusicRequestStore(db)
+    assert.equal(createEventStore(db).current(), null)
   } finally {
     db?.close()
     rmSync(dir, { recursive: true, force: true })

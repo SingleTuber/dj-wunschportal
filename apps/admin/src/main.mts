@@ -1,72 +1,122 @@
 import { startHealthServer } from "../../shared/health-server.mjs";
 import { callCore, relayEvents } from "../../shared/core-client.mjs";
 import { escapeHtml, page } from "../../shared/page.mjs";
-import { checkLocalRequest, redirect, reply } from "../../shared/portal-http.mjs";
+import { checkLocalRequest, HttpError, readForm, redirect, reply } from "../../shared/portal-http.mjs";
 
 interface Song { id: number; title: string; artist: string; tableId: string }
-interface DjList { event: string; paused: boolean; open: Song[]; played: Song[] }
+interface DjList { event: { id: string; name: string }; paused: boolean; open: Song[]; played: Song[] }
 
-function items(songs: Song[], open: boolean) {
+function eventField(id: string) {
+  return `<input type="hidden" name="eventId" value="${escapeHtml(id)}">`;
+}
+
+function items(songs: Song[], eventId?: string) {
   return songs.map(song => {
     const table = song.tableId === "tisch-1" ? "Tisch 1" : escapeHtml(song.tableId);
     return `<li><div><strong>${escapeHtml(song.title)}</strong>${escapeHtml(song.artist)}
-      <small>${table}</small></div>${open ? `<form method="post" action="/wuensche/${song.id}/gespielt">
-      <button class="quiet">Als gespielt markieren</button></form>` : ""}</li>`;
+      <small>${table}</small></div>${eventId ? `<form method="post" action="/wuensche/${song.id}/gespielt">
+      ${eventField(eventId)}<button class="quiet">Als gespielt markieren</button></form>` : ""}</li>`;
   }).join("");
 }
 
-function panel(list: DjList) {
-  return `<p>${escapeHtml(list.event)}</p><h1>Musikwünsche</h1>
+function panel(list: DjList | null) {
+  if (!list) return `<h1>Veranstaltung starten</h1>
+    <p>Mit dem Start öffnest du die Wunschannahme für Tisch 1.</p>
+    <form method="post" action="/veranstaltung/starten">
+      <label for="name">Name der Veranstaltung</label>
+      <input id="name" name="name" required maxlength="100" autocomplete="off">
+      <button class="submit">Veranstaltung starten</button>
+    </form>`;
+  const { id, name } = list.event;
+  return `<p>${escapeHtml(name)}</p><h1>Musikwünsche</h1>
     <div class="row intake">
       <strong role="status">${list.paused ? "Wunschannahme pausiert" : "Wunschannahme offen"}</strong>
       <form method="post" action="/annahme/${list.paused ? "oeffnen" : "pausieren"}">
+        ${eventField(id)}
         <button class="${list.paused ? "" : "quiet"}">${list.paused ? "Wieder öffnen" : "Pausieren"}</button>
       </form>
     </div>
     <div class="row"><h2>Offen (${list.open.length})</h2><a href="/">Aktualisieren</a></div>
-    ${list.open.length ? "<ul>" + items(list.open, true) + "</ul>" : "<p>Aktuell sind keine Wünsche offen.</p>"}
-    <details><summary>Gespielt (${list.played.length})</summary><ul>${items(list.played, false)}</ul></details>`;
+    ${list.open.length ? "<ul>" + items(list.open, id) + "</ul>" : "<p>Aktuell sind keine Wünsche offen.</p>"}
+    <details><summary>Gespielt (${list.played.length})</summary><ul>${items(list.played)}</ul></details>
+    <a class="end-link" href="/veranstaltung/${id}/beenden">Veranstaltung beenden</a>`;
+}
+
+function confirmation(list: DjList) {
+  return page("Veranstaltung beenden", `<section><h1>Veranstaltung beenden?</h1>
+    <strong>${escapeHtml(list.event.name)}</strong>
+    <p>Offen (${list.open.length}) · Gespielt (${list.played.length})</p>
+    <p>Alle Wünsche dieser Veranstaltung, auch neu eingehende, und ihr Spielstatus werden endgültig gelöscht.
+    Der Tischlink bleibt für die nächste Veranstaltung gültig.</p>
+    <form class="row" method="post" action="/veranstaltung/beenden">
+      ${eventField(list.event.id)}
+      <a href="/">Abbrechen</a>
+      <button class="danger" name="confirm" value="yes">Beenden und Wünsche löschen</button>
+    </form></section>`);
 }
 
 const liveScript = `
 const target = document.querySelector("#wishes");
 let revision = 0;
-let last = target.innerHTML;
 const events = new EventSource("/ereignisse");
 events.onmessage = async () => {
   const current = ++revision;
   try {
     const response = await fetch("/liste");
     if (!response.ok || current !== revision) return;
-    const html = await response.text();
-    if (current !== revision || html === last) return;
-    const opened = target.querySelector("details").open;
+    const template = document.createElement("template");
+    template.innerHTML = await response.text();
+    if (current !== revision || template.innerHTML === target.innerHTML) return;
+    if (target.querySelector("#name") && template.content.querySelector("#name")) return;
+    const previousId = target.querySelector('[name="eventId"]')?.value;
+    const sameEvent = previousId && previousId === template.content.querySelector('[name="eventId"]')?.value;
+    const opened = target.querySelector("details")?.open;
     const focused = document.activeElement?.closest("form")?.getAttribute("action");
-    target.innerHTML = html;
-    last = html;
-    target.querySelector("details").open = opened;
-    if (focused) Array.from(target.querySelectorAll("form"))
+    target.replaceChildren(template.content);
+    if (sameEvent && opened) target.querySelector("details").open = true;
+    if (sameEvent && focused) Array.from(target.querySelectorAll("form"))
       .find(form => form.getAttribute("action") === focused)?.querySelector("button")?.focus();
   } catch { /* The refresh link remains available. */ }
 };`;
 
+async function loadList(): Promise<DjList | null> {
+  return JSON.parse(await callCore("/requests"));
+}
+
 startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res) => {
   checkLocalRequest(req);
   if (req.method === "GET" && (req.url === "/" || req.url === "/liste")) {
-    const html = panel(JSON.parse(await callCore("/requests")) as DjList);
+    const html = panel(await loadList());
     return reply(res, 200, req.url === "/liste" ? html :
       page("DJ-Liste", '<section id="wishes">' + html + '</section>', "/liste.js"), "text/html");
   }
   if (req.method === "GET" && req.url === "/liste.js") return reply(res, 200, liveScript, "text/javascript");
   if (req.method === "GET" && req.url === "/ereignisse") return relayEvents(res);
-  if (req.method === "POST" && (req.url === "/annahme/pausieren" || req.url === "/annahme/oeffnen")) {
-    await callCore(req.url === "/annahme/pausieren" ? "/submissions/pause" : "/submissions/resume", "POST");
-    return redirect(res, "/");
+  const end = /^\/veranstaltung\/([a-f0-9-]+)\/beenden$/.exec(req.url ?? "");
+  if (req.method === "GET" && end) {
+    const list = await loadList();
+    if (!list || list.event.id !== end[1]) return redirect(res, "/");
+    return reply(res, 200, confirmation(list), "text/html");
   }
-  const mark = /^\/wuensche\/([1-9]\d*)\/gespielt$/.exec(req.url ?? "");
-  if (req.method === "POST" && mark) {
-    await callCore("/requests/" + mark[1] + "/played", "POST");
-    return redirect(res, "/");
+  if (req.method === "POST") {
+    const mark = /^\/wuensche\/([1-9]\d*)\/gespielt$/.exec(req.url ?? "");
+    const routes = new Map([
+      ["/veranstaltung/starten", "/event/start"],
+      ["/veranstaltung/beenden", "/event/end"],
+      ["/annahme/pausieren", "/submissions/pause"],
+      ["/annahme/oeffnen", "/submissions/resume"]
+    ]);
+    const path = mark ? "/requests/" + mark[1] + "/played" : routes.get(req.url ?? "");
+    if (path) {
+      try {
+        await callCore(path, "POST", await readForm(req));
+        return redirect(res, "/");
+      } catch (error) {
+        if (!(error instanceof HttpError)) throw error;
+        return reply(res, error.status, page("DJ-Liste", `<section>
+          <p role="alert">${escapeHtml(error.message)}</p><a href="/">Zur DJ-Ansicht</a></section>`), "text/html");
+      }
+    }
   }
   reply(res, 404, "Nicht gefunden.");
 });

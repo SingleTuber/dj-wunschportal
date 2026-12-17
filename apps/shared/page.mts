@@ -23,6 +23,8 @@ li strong,li small{display:block}small{color:#c3cec7}.quiet{padding:.55rem .8rem
 details{margin-top:1.5rem}summary{cursor:pointer}.error{color:#ffc7ac}
 .intake{padding:.9rem 0;border-block:1px solid #394548;margin-bottom:1.3rem}
 .pause{color:#ffe1a3}button:disabled{opacity:.55;cursor:default}
+section{overflow-wrap:anywhere}.end-link{display:inline-block;margin-top:2rem;color:#ffc7ac}
+.danger{background:#ffb99f;color:#391b12}.danger:hover{background:#ffd2bf}
 </style></head><body><main><header><i aria-hidden="true"></i>DJ-Wunschportal</header>${content}</main>
 ${script ? '<script src="' + script + '" defer></script>' : ''}</body></html>`;
 }

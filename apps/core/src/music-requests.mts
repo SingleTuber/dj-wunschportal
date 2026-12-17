@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { transaction } from './events.mjs'
 
 interface NewMusicRequest {
   eventId: string
@@ -79,23 +80,12 @@ export function createMusicRequestStore(db: DatabaseSync) {
       const title = required(request.title, 'Titel')
       const artist = required(request.artist, 'Interpret')
       // Serialize the pause check, duplicate check and write across connections.
-      db.exec('BEGIN IMMEDIATE')
-      try {
-        let result: number | 'open' | 'played' | null = null
-        if (!paused.get(eventId)) {
-          const played = duplicate.get(eventId, songKey(title), songKey(artist))?.played
-          if (played === null) {
-            result = Number(insert.run(eventId, tableId, title, artist).lastInsertRowid)
-          } else {
-            result = played === 1 ? 'played' : 'open'
-          }
-        }
-        db.exec('COMMIT')
-        return result
-      } catch (error) {
-        if (db.isTransaction) db.exec('ROLLBACK')
-        throw error
-      }
+      return transaction(db, () => {
+        if (paused.get(eventId)) return null
+        const played = duplicate.get(eventId, songKey(title), songKey(artist))?.played
+        if (played === null) return Number(insert.run(eventId, tableId, title, artist).lastInsertRowid)
+        return played === 1 ? 'played' : 'open'
+      })
     },
     markPlayed(eventId: string, id: number) {
       if (mark.run(eventId, id).changes) return true

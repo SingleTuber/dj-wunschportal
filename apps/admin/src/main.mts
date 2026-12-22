@@ -1,3 +1,4 @@
+import { liveScript } from "./live.mjs";
 import { bounds, type Limits } from "../../shared/limits.mjs";
 import { guestCode, guestCodePage } from "./guest-code.mjs";
 import { startHealthServer } from "../../shared/health-server.mjs";
@@ -80,30 +81,6 @@ function confirmation(list: DjList) {
     </form></section>`);
 }
 
-const liveScript = `
-const target = document.querySelector("#wishes");
-let revision = 0;
-const events = new EventSource("/ereignisse");
-events.onmessage = async () => {
-  const current = ++revision;
-  try {
-    const response = await fetch("/liste");
-    if (!response.ok || current !== revision) return;
-    const template = document.createElement("template");
-    template.innerHTML = await response.text();
-    if (current !== revision || template.innerHTML === target.innerHTML) return;
-    if (target.querySelector("#name") && template.content.querySelector("#name")) return;
-    const previousId = target.querySelector('[name="eventId"]')?.value;
-    const sameEvent = previousId && previousId === template.content.querySelector('[name="eventId"]')?.value;
-    const opened = Array.from(target.querySelectorAll("details"), item => item.open);
-    const focused = document.activeElement?.closest("form")?.getAttribute("action");
-    target.replaceChildren(template.content);
-    if (sameEvent) target.querySelectorAll("details").forEach((item, index) => item.open = !!opened[index]);
-    if (sameEvent && focused) Array.from(target.querySelectorAll("form"))
-      .find(form => form.getAttribute("action") === focused)?.querySelector("button")?.focus();
-  } catch { /* The refresh link remains available. */ }
-};`;
-
 async function loadList(): Promise<DjList | null> {
   return JSON.parse(await callCore("/requests"));
 }
@@ -125,7 +102,7 @@ startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res
   if (req.method === "GET" && (req.url === "/" || req.url === "/liste")) {
     const html = panel(await loadList());
     return reply(res, 200, req.url === "/liste" ? html :
-      page("DJ-Liste", '<nav><a href="/qr">QR-Code für Gäste</a></nav><section id="wishes">' + html + '</section>', "/liste.js"), "text/html");
+      page("DJ-Liste", '<nav><a href="/qr">QR-Code für Gäste</a></nav><p id="list-warning" role="status" class="pause" hidden>Liste wird aktualisiert. Der angezeigte Stand kann veraltet sein.</p><section id="wishes">' + html + '</section>', "/liste.js"), "text/html");
   }
   if (req.method === "GET" && req.url === "/liste.js") return reply(res, 200, liveScript, "text/javascript");
   if (req.method === "GET" && req.url === "/ereignisse") return relayEvents(res);

@@ -1,20 +1,50 @@
 # DJ-Wunschportal
 
-Gäste scannen den QR-Code an ihrem Tisch und reichen einen Musikwunsch mit Titel und Interpret ein. Der DJ verwaltet die Wünsche und entscheidet, welchen Song er als Nächstes spielt.
+Alle Gäste öffnen denselben Link `/wunsch` und senden Titel und Interpret. Der DJ entscheidet selbst, was er spielt. Gäste sehen nur ihre eigenen Wünsche mit dem Status „Eingegangen“, „Vorgemerkt“, „Gespielt“ oder „Abgelehnt“.
 
-Die Entwicklung startet lokal. Für den späteren Produktivbetrieb ist ein separater Linux-vServer vorgesehen.
+**Lokale Vorschau.** Gastseite und DJ-Liste lauschen auf `127.0.0.1`. Die DJ-Ansicht hat noch keine produktive Anmeldung. Für einen öffentlichen Betrieb stehen unter anderem Zugriffstrennung, HTTPS, Schutz vor Überlastung und die Abnahme auf dem Zielserver aus.
 
-## Lokal entwickeln und testen
+## Unter Windows testen
 
-Der geprüfte Windows-Stand verwendet Node.js `24.21.0`, npm `11.19.0` und den projektlokalen TypeScript-Compiler `7.0.2`.
-
-Im Stammverzeichnis des Repositorys ausführen:
+Im Repository mit Node.js `24.21.0`, npm `11.19.0` und dem lokalen TypeScript-Compiler `7.0.2` arbeiten. In einer eigenen PowerShell für den Test starten.
 
 ```powershell
 npm.cmd ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { throw 'Installation fehlgeschlagen' }
 npm.cmd test
+if ($LASTEXITCODE -ne 0) { throw 'Tests fehlgeschlagen' }
+$env:MWP_DB_PATH = ':memory:'
+npm.cmd run start:local
 ```
 
-`npm ci` installiert die im Lockfile festgelegten Paketversionen. `npm test` baut den Application Core und prüft mit dem Node.js-Test-Runner, ob `getHealth()` den Dienstnamen `core` und den Status `ok` zurückgibt.
+Der Testlauf kompiliert nach `dist/` und führt sechs Testdateien mit dem Node.js-Test-Runner aus. Sie prüfen Core-Status, HTTP-Dienste, Prozesskommunikation, Datenbankregeln, Portalabläufe und Live-Skripte. Nach Quelländerungen vor dem Neustart erneut `npm.cmd test` oder für einen reinen Build `npm.cmd run build` ausführen.
 
-Für einen einzelnen Build genügt `npm.cmd run build`. Das erzeugte JavaScript liegt unter `dist/`.
+Der lokale Start verbindet Core, Gateway und DJ-Verwaltung. Der Core nutzt unter Windows eine Named Pipe und unter Linux einen Unix-Socket in einem eigenen temporären Verzeichnis. Das Startskript übergibt die interne Adresse über `MWP_CORE_ENDPOINT`. Den Start mit Strg+C beenden.
+
+## Einen Abend durchspielen
+
+1. Die im Terminal angezeigte DJ-Adresse öffnen, standardmäßig [DJ-Liste](http://127.0.0.1:3101/). Einen Namen eingeben und die Veranstaltung starten.
+2. Auf demselben Rechner die [Gastseite](http://127.0.0.1:3100/wunsch) aufrufen. Titel und Interpret senden. Für einen unabhängigen Gast ein anderes Browserprofil verwenden.
+3. In der DJ-Liste vormerken, als gespielt markieren oder ablehnen. Die persönliche Anzeige aktualisiert sich über Server-Sent Events. Bei einer Warnung kann die Anzeige veraltet sein. Verbindung und Liste prüfen.
+4. Über „Wunschlimits“ Maximum und Mindestabstand einstellen. Standardmäßig sind drei offene Wünsche je Browserprofil und 60 Sekunden Abstand vorgesehen. Vormerkungen zählen mit. „Pausieren“ unterbricht neue Einreichungen. „Wieder öffnen“ lässt sie erneut zu.
+5. Die Veranstaltung erst zum tatsächlichen Ende bewusst beenden. Die Bestätigung löscht die Wünsche, Status, Pause und Limits der aktiven Veranstaltung. Der gemeinsame Link bleibt bestehen.
+
+Die Vorschau unter [QR-Code für Gäste](http://127.0.0.1:3101/qr) zeigt den gemeinsamen Link. Die lokale Adresse funktioniert nur auf dem Entwicklungsrechner. `MWP_PUBLIC_GUEST_ORIGIN` ändert die Zieladresse im QR-Code. HTTPS und Erreichbarkeit müssen separat eingerichtet werden. Für andere lokale Ports vor dem Start `MWP_GATEWAY_PORT` und `MWP_ADMIN_PORT` setzen.
+
+## Testdaten und Neustart
+
+Mit `:memory:` endet der Testbestand beim Prozessende. Für einen Neustarttest in einer separaten PowerShell vor dem Start eine eigene, bisher unbenutzte Datei auswählen.
+
+```powershell
+$env:MWP_DB_PATH = Join-Path $env:TEMP ("mwp-" + [guid]::NewGuid().ToString("N") + ".sqlite")
+Write-Output $env:MWP_DB_PATH
+npm.cmd run start:local
+```
+
+Einen Testabend starten, einen Wunsch senden, pausieren und die Prozesse mit Strg+C stoppen. Im selben Fenster nur `npm.cmd run start:local` wiederholen. Prüfen, ob Veranstaltung, Wunsch und Pause erhalten sind. Dann die Testveranstaltung in der DJ-Ansicht beenden. Die Testdatei bleibt am ausgegebenen Pfad. Ohne `MWP_DB_PATH` verwendet der Core `.dj-wunschportal/portal.sqlite` im persönlichen Benutzerverzeichnis.
+
+## Frühere Datenbanken
+
+Für die erste Installation eine leere Datenbank verwenden. Testdaten bleiben lokal. Bei einem alten Bestand ohne Tabelle `active_event` übernimmt der Core eine einzelne alte Veranstaltung automatisch. Bei mehreren alten Namen stoppt er ohne eindeutige Auswahl und rollt die Initialisierung zurück. Die Namen vorab lokal prüfen. Nur bei bewusster Übernahme vor dem ersten erfolgreichen Start `$env:MWP_EVENT_ID` auf den exakten alten Namen setzen. Anschließend die Variable im Testfenster wieder entfernen.
+
+Andere Altbestände bleiben separat erhalten. Sie erscheinen nicht im aktiven Abend und sein Ende löscht sie nicht. Eine vorhandene Tabelle `active_event` markiert die bereits erfolgte Umstellung. Bei einer Warnung über nicht zugeordnete Daten den Bestand separat prüfen. Ein erneuter Start mit anderer Auswahl reaktiviert keine alten Veranstaltungen.

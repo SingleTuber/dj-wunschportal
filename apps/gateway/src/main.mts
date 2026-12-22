@@ -4,7 +4,7 @@ import { escapeHtml, page } from "../../shared/page.mjs";
 import { checkLocalRequest, HttpError, readForm, redirect, reply, songFields } from "../../shared/portal-http.mjs";
 import { forEvent, limitNotice, personal, readGuest, setGuest, submissionScript, type Intake } from "./personal.mjs";
 
-function guest(state: Intake, form = new URLSearchParams(), error = "") {
+function guest(state: Intake, form = new URLSearchParams(), error = "", newGuest = false) {
   const { eventId, paused } = state;
   if (!eventId) return page("Musikwunsch", `<section><h1>Keine aktive Veranstaltung</h1>
     <p>Hier kannst du dir Musik wünschen, sobald der DJ die Veranstaltung startet.</p>
@@ -22,7 +22,7 @@ function guest(state: Intake, form = new URLSearchParams(), error = "") {
     <label for="title">Titel</label><input id="title" name="title" required maxlength="200" value="${value("title")}">
     <label for="artist">Interpret</label><input id="artist" name="artist" required maxlength="200" value="${value("artist")}">
     ${limitNotice(state)}
-    <button class="submit"${paused || state.restriction ? " disabled" : ""}>Wunsch senden</button></form></section>${personal(state)}`, "/annahme.js");
+    <button class="submit"${paused || state.restriction ? " disabled" : ""}>Wunsch senden</button></form></section>${personal(state, false, newGuest)}`, "/annahme.js");
 }
 
 startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req, res) => {
@@ -44,14 +44,16 @@ startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req,
   }
   if (req.method === "GET" && (req.url === "/wunsch" || req.url === "/wunsch/bestaetigt")) {
     const state = await load();
-    if (state.eventId) setGuest(res, forEvent(visitor, state.eventId));
+    const identity = state.eventId ? forEvent(visitor, state.eventId) : undefined;
+    const newGuest = !!identity && identity !== visitor;
+    if (identity) setGuest(res, identity);
     else if (visitor) setGuest(res);
     if (req.url === "/wunsch/bestaetigt" && state.eventId) {
-      return reply(res, 200, page("Deine Musikwünsche", `${personal(state, true)}
+      return reply(res, 200, page("Deine Musikwünsche", `${personal(state, true, newGuest)}
         <section>${state.wishes?.length ? "" : "<p>Für die persönliche Anzeige sind Cookies im selben Browser erforderlich.</p>"}
         <a class="action" href="/wunsch">Weiteren Wunsch senden</a></section>`, "/annahme.js"), "text/html");
     }
-    return reply(res, 200, guest(state), "text/html");
+    return reply(res, 200, guest(state, undefined, "", newGuest), "text/html");
   }
   if (req.method === "POST" && (req.url === "/wunsch" || req.url === "/tisch/1")) {
     const form = await readForm(req);

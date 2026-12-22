@@ -30,4 +30,5 @@ function follow(url, receive) {
   }
   button.onclick = connect;
   connect();
+  return connect;
 }`;

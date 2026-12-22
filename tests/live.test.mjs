@@ -5,7 +5,7 @@ import { submissionScript } from "../dist/gateway/src/personal.mjs";
 import { liveScript } from "../dist/admin/src/live.mjs";
 
 // Exercise the delivered browser scripts without a network or real delays.
-function browser(script, { fetch, elements = {}, replace } = {}) {
+function browser(script, { fetch, elements = {}, replace, BroadcastChannel, sessionStorage, scrollTo } = {}) {
   const sources = [];
   class EventSource {
     static CONNECTING = 0;
@@ -18,7 +18,7 @@ function browser(script, { fetch, elements = {}, replace } = {}) {
   }
   const timeouts = new Map();
   const target = {
-    innerHTML: "initial",
+    innerHTML: "initial", addEventListener() {},
     querySelector: () => null, querySelectorAll: () => [],
     replaceChildren(content) { this.innerHTML = content.innerHTML; }
   };
@@ -26,14 +26,16 @@ function browser(script, { fetch, elements = {}, replace } = {}) {
   const connection = { hidden: true };
   const reconnect = {};
   const nodes = { "#connection": connection, "#reconnect": reconnect, "#wishes": target, "#list-warning": warning, ...elements };
-  const document = {
+  const window = Object.assign(new EventTarget(), { scrollTo });
+  const document = Object.assign(new EventTarget(), {
     querySelector: key => nodes[key] ?? null,
     createElement(tag) {
       assert.equal(tag, "template");
       return { get content() { return this; }, querySelector: () => null };
     }
-  };
+  });
   runInNewContext(script, {
+    window, BroadcastChannel, sessionStorage,
     document, fetch, EventSource, location: { replace }, AbortSignal, performance,
     setTimeout(fn, delay) { timeouts.set(fn, delay); return fn; },
     clearTimeout(id) { timeouts.delete(id); }
@@ -44,7 +46,7 @@ function browser(script, { fetch, elements = {}, replace } = {}) {
     timeouts.delete(fn);
     return fn();
   }
-  return { target, warning, connection, reconnect, sources, timeouts, tick };
+  return { document, window, target, warning, connection, reconnect, sources, timeouts, tick };
 }
 
 for (const failure of ["503", "Netzfehler"]) {
@@ -151,4 +153,95 @@ test("Nach Unterbrechung werden Pause und Eventwechsel ohne Absenden übernommen
   assert.equal(next.readyState, 2);
   assert.equal(mine.removed, true);
   assert.equal(redirect, "/wunsch");
+});
+
+function guestTab(BroadcastChannel, dataset = { event: "abc" }) {
+  const button = {};
+  const form = { title: "Entwurf", querySelector: () => button };
+  const mine = { dataset, querySelector: () => ({ replaceChildren() {} }) };
+  const tab = browser(submissionScript, {
+    BroadcastChannel, elements: { form, "#mine": mine, "#pause": {}, "#limit": { dataset: { wait: "0" } } }
+  });
+  return { ...tab, button, form };
+}
+
+test("Zweiter Erstaufruf wechselt den Gaststream ohne Kennung oder Entwurf zu übertragen", () => {
+  const channels = [];
+  const sent = [];
+  class Channel {
+    constructor(name) { assert.equal(name, "mwp-guest"); channels.push(this); }
+    postMessage(data) {
+      sent.push(data);
+      for (const other of channels) if (other !== this) other.onmessage({ data });
+    }
+  }
+  const first = guestTab(Channel, { event: "abc", newGuest: "" });
+  const old = first.sources[0];
+  old.send('{"eventId":"abc","paused":false}');
+  const second = guestTab(Channel, { event: "abc", newGuest: "" });
+  assert.equal(old.readyState, 2);
+  assert.equal(first.sources.length, 2);
+  assert.equal(second.sources.length, 1);
+  first.sources[1].send('{"eventId":"abc","paused":false,"restriction":{"full":true}}');
+  old.onmessage({ data: '{"eventId":"abc","paused":false}' });
+  assert.equal(first.button.disabled, true);
+  assert.equal(first.form.title, "Entwurf");
+  guestTab(Channel);
+  assert.deepEqual(sent, ["refresh", "refresh"]);
+  assert.equal(first.sources.length, 2);
+});
+
+test("Tab-Rückkehr ohne Kanal ersetzt auch eine wartende Wiederverbindung", () => {
+  const tab = guestTab(class { constructor() { throw new Error("nicht verfügbar"); } });
+  tab.document.visibilityState = "hidden";
+  tab.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(tab.sources.length, 1);
+  tab.sources[0].close();
+  tab.sources[0].onerror();
+  tab.document.visibilityState = "visible";
+  tab.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(tab.timeouts.size, 0);
+  assert.equal(tab.sources.length, 2);
+  tab.window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  assert.equal(tab.sources[1].readyState, 2);
+  assert.equal(tab.sources.length, 3);
+  assert.equal(tab.form.title, "Entwurf");
+});
+
+test("DJ-Aktion merkt die Ansicht einmalig im selben Tab und nur für denselben Abend", () => {
+  const storage = new Map();
+  const sessionStorage = {
+    getItem: key => storage.get(key), removeItem: key => storage.delete(key),
+    setItem: (key, value) => storage.set(key, value)
+  };
+  function load(value) {
+    const details = [{ open: false }, { open: false }];
+    let submit;
+    const target = {
+      querySelector: () => ({ value }), querySelectorAll: () => details,
+      addEventListener(name, fn) { assert.equal(name, "submit"); submit = fn; }
+    };
+    const b = browser(liveScript, {
+      elements: { "#wishes": target }, sessionStorage,
+      scrollTo(x, y) { target.position = y; }
+    });
+    function act() {
+      b.window.scrollY = 940;
+      details[1].open = true;
+      submit({ target: { ...target, closest: () => true } });
+    }
+    return { target, details, act };
+  }
+  load("abend").act();
+  const resumed = load("abend");
+  assert.equal(resumed.target.position, 940);
+  assert.deepEqual(resumed.details.map(d => d.open), [false, true]);
+  assert.equal(storage.size, 0);
+  resumed.act();
+  const next = load("anderer");
+  assert.equal(next.target.position, undefined);
+  assert.equal(next.details[1].open, false);
+  assert.equal(storage.size, 0);
+  sessionStorage.setItem = () => { throw new Error("gesperrt"); };
+  assert.doesNotThrow(() => next.act());
 });

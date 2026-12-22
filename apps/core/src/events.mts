@@ -14,10 +14,29 @@ export function transaction<T>(db: DatabaseSync, run: () => T): T {
   }
 }
 
-export function createEventStore(db: DatabaseSync, previousName = "Lokale Veranstaltung") {
+export function createEventStore(db: DatabaseSync, previousName?: string) {
   transaction(db, () => {
-    // The presence of the table marks the one-time upgrade, even after an event ends.
-    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='active_event'").get()) return;
+    const migrated = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='active_event'").get();
+    const ids = db.prepare(`
+      SELECT event_id FROM music_requests UNION SELECT event_id FROM paused_submissions
+      UNION SELECT event_id FROM submission_limits
+    `).all().map(row => String(row.event_id));
+    // A marker with no active row also represents a deliberately ended event.
+    // Never re-import left-over data, even if a different name is supplied later.
+    if (migrated) {
+      const current = db.prepare("SELECT id FROM active_event WHERE slot = 1").get();
+      if (ids.some(id => id !== current?.id)) {
+        console.warn("Nicht zugeordnete Veranstaltungsdaten vorhanden. Bestand separat prüfen.");
+      }
+      return;
+    }
+    const name = ids.length > 1 ? previousName : ids[0];
+    if (ids.length && (!name?.trim() || !ids.includes(name))) {
+      throw new Error("Altbestand nicht eindeutig. Vor dem ersten Start MWP_EVENT_ID auf den gewünschten alten Veranstaltungsnamen setzen.");
+    }
+    if (ids.length > 1) {
+      console.warn("Nur die gewählte Veranstaltung wird übernommen. Übrige Altdaten bleiben separat erhalten.");
+    }
     db.exec(`
       CREATE TABLE active_event (
         slot INTEGER PRIMARY KEY CHECK (slot = 1),
@@ -25,14 +44,11 @@ export function createEventStore(db: DatabaseSync, previousName = "Lokale Verans
         name TEXT NOT NULL
       )
     `);
-    const legacy = db.prepare(`
-      SELECT event_id FROM music_requests UNION SELECT event_id FROM paused_submissions
-    `).all().map(row => String(row.event_id));
-    const name = legacy.includes(previousName) ? previousName : legacy.length === 1 ? legacy[0] : null;
     if (name) {
       const id = randomUUID();
       db.prepare("INSERT INTO active_event VALUES (1, ?, ?)").run(id, name);
       db.prepare("UPDATE music_requests SET event_id = ? WHERE event_id = ?").run(id, name);
+      db.prepare("UPDATE submission_limits SET event_id = ? WHERE event_id = ?").run(id, name);
       db.prepare("UPDATE paused_submissions SET event_id = ? WHERE event_id = ?").run(id, name);
     }
   });

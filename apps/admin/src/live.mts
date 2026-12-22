@@ -7,6 +7,42 @@ let revision = 0;
 let retry;
 let delay = 1000;
 
+// Keep native form submission and redirects. Remember only the view in this tab.
+const viewKey = "mwp-dj-view";
+function expanded() {
+  return Array.from(target.querySelectorAll("details"), item => item.open);
+}
+function restoreDetails(opened) {
+  target.querySelectorAll("details").forEach((item, index) => item.open = opened[index] === true);
+}
+function restoreView() {
+  try {
+    const raw = sessionStorage.getItem(viewKey);
+    if (!raw) return;
+    sessionStorage.removeItem(viewKey);
+    const view = JSON.parse(raw);
+    if (!view?.eventId || view.eventId !== target.querySelector('[name="eventId"]')?.value ||
+        !(Date.now() < view.expires) || !Array.isArray(view.opened) || !Number.isFinite(view.y)) return;
+    restoreDetails(view.opened);
+    window.scrollTo(0, view.y);
+  } catch {
+    // Storage may be disabled. All actions still work as regular forms.
+  }
+}
+restoreView();
+target.addEventListener("submit", event => {
+  const form = event.target;
+  if (event.defaultPrevented || !form.closest(".actions")) return;
+  try {
+    sessionStorage.setItem(viewKey, JSON.stringify({
+      eventId: form.querySelector('[name="eventId"]').value,
+      expires: Date.now() + 30000, opened: expanded(), y: window.scrollY
+    }));
+  } catch {
+    // Saving the view must never prevent an action.
+  }
+});
+
 async function refreshList() {
   clearTimeout(retry);
   const current = ++revision;
@@ -24,10 +60,10 @@ async function refreshList() {
     if (target.querySelector("#name") && template.content.querySelector("#name")) return;
     const previousId = target.querySelector('[name="eventId"]')?.value;
     const sameEvent = previousId && previousId === template.content.querySelector('[name="eventId"]')?.value;
-    const opened = Array.from(target.querySelectorAll("details"), item => item.open);
+    const opened = expanded();
     const focused = document.activeElement?.closest("form")?.getAttribute("action");
     target.replaceChildren(template.content);
-    if (sameEvent) target.querySelectorAll("details").forEach((item, index) => item.open = !!opened[index]);
+    if (sameEvent) restoreDetails(opened);
     if (sameEvent && focused) Array.from(target.querySelectorAll("form"))
       .find(form => form.getAttribute("action") === focused)?.querySelector("button")?.focus();
   } catch {

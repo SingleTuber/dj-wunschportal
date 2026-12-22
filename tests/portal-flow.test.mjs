@@ -606,3 +606,70 @@ test("Nur ein gleichzeitiger Speicherversuch gewinnt und der Vergleich ist zwing
   assert.equal(saved.maxOpen, results[0].status === 303 ? "5" : "6");
   assert.equal(saved.cooldownSeconds, "60");
 });
+
+test("Nur neu vergebene Gastkennungen lösen einen Tab-Abgleich aus", { timeout: 20000 }, async t => {
+  const { guestUrl } = await activePortal(t);
+  const [a, b] = await Promise.all([fetch(guestUrl), fetch(guestUrl)]);
+  const cookies = [a, b].map(r => r.headers.get("set-cookie").split(";")[0]);
+  assert.notEqual(cookies[0], cookies[1]);
+  for (const res of [a, b]) {
+    const html = await res.text();
+    assert.match(html, /data-new-guest/);
+    for (const c of cookies) assert.ok(!html.includes(c.split("=")[1]));
+  }
+  const known = await fetch(guestUrl, { headers: { cookie: cookies[1] } });
+  assert.doesNotMatch(await known.text(), /data-new-guest/);
+});
+
+test("Mehrdeutige Altdatei bleibt bei abgebrochenem Core-Start unverändert", { timeout: 20000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "mwp-choice-"));
+  const file = join(dir, "abend.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`CREATE TABLE music_requests (id INTEGER PRIMARY KEY, event_id TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL);
+      INSERT INTO music_requests VALUES (1, 'Erster', 'Test A', 'Band'), (2, 'Zweiter', 'Test B', 'Band')`);
+  } finally {
+    db.close();
+  }
+  const { readFileSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const before = readFileSync(file);
+  const result = spawnSync(process.execPath, ["dist/core/src/main.mjs"], {
+    env: { ...process.env, MWP_DB_PATH: file, MWP_EVENT_ID: "" }, encoding: "utf8", timeout: 5000
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Altbestand nicht eindeutig/);
+  assert.doesNotMatch(result.stderr, /Test A|Test B|Erster|Zweiter/);
+  assert.deepEqual(readFileSync(file), before);
+  // The subtest closes both processes before the parent removes the SQLite file on Windows.
+  await t.test("Explizite Auswahl übernimmt nur den gewählten Abend", async phase => {
+    const core = await start(phase, "core", { MWP_DB_PATH: file, MWP_EVENT_ID: "Zweiter" });
+    const { port } = await start(phase, "admin", { MWP_CORE_ENDPOINT: core.endpoint, MWP_ADMIN_PORT: "0" });
+    const html = await (await fetch("http://127.0.0.1:" + port + "/liste")).text();
+    assert.match(html, /Test B/);
+    assert.doesNotMatch(html, /Test A/);
+  });
+});
+
+test("Abgesenktes Maximum und Restfrist gelten nacheinander auch bei Vormerkung", { timeout: 20000 }, async t => {
+  const portal = await activePortal(t);
+  const { admin, post } = portal;
+  const a = await newGuest(portal);
+  assert.match(await (await fetch(admin + "/limits")).text(), /je Browserprofil/);
+  assert.match(await (await fetch(admin + "/liste")).text(), /je Browserprofil/);
+  assert.equal((await post(admin + "/limits", { ...initialLimits, maxOpen: 3, cooldownSeconds: 0 })).status, 303);
+  assert.equal((await a.submit("Eins")).status, 303);
+  assert.equal((await a.submit("Zwei")).status, 303);
+  assert.equal((await post(admin + "/wuensche/1/vormerken")).status, 303);
+  assert.equal((await post(admin + "/limits", { expectedMaxOpen: 3, expectedCooldownSeconds: 0,
+    maxOpen: 1, cooldownSeconds: 60 })).status, 303);
+  assert.match(await a.view(), /Vorgemerkte Wünsche zählen mit/);
+  assert.equal((await post(admin + "/wuensche/2/ablehnen")).status, 303);
+  assert.match(await a.view(), /Limit für offene Wünsche erreicht/);
+  assert.equal((await post(admin + "/wuensche/1/gespielt")).status, 303);
+  const html = await a.view();
+  assert.match(html, /nächsten Wunsch in [1-9][0-9]? s/);
+  assert.match(html, /class="submit" disabled/);
+  assert.equal((await a.submit("Drei")).status, 429);
+});

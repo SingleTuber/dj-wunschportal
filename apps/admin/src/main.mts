@@ -44,7 +44,7 @@ function panel(list: DjList | null) {
         <button class="${list.paused ? "" : "quiet"}">${list.paused ? "Wieder öffnen" : "Pausieren"}</button>
       </form>
     </div>
-    <p><a href="/limits">Wunschlimits</a> · Max. ${list.limits.maxOpen} offen pro Gast · ${list.limits.cooldownSeconds} s Abstand</p>
+    <p><a href="/limits">Wunschlimits</a> · Max. ${list.limits.maxOpen} offen je Browserprofil · ${list.limits.cooldownSeconds} s Abstand</p>
     <div class="row"><h2>Offen (${list.open.length})</h2><a href="/">Aktualisieren</a></div>
     ${list.open.length ? "<ul>" + items(list.open, id) + "</ul>" : "<p>Aktuell sind keine Wünsche offen.</p>"}
     <details><summary>Gespielt (${list.played.length})</summary><ul>${items(list.played)}</ul></details>
@@ -64,9 +64,9 @@ function limitSettings({ event, limits }: DjList, proposal?: Limits) {
       ${eventField(event.id)}
       <input type="hidden" name="expectedMaxOpen" value="${limits.maxOpen}">
       <input type="hidden" name="expectedCooldownSeconds" value="${limits.cooldownSeconds}">
-      <label for="maxOpen">Offene Wünsche pro Gast</label>
+      <label for="maxOpen">Offene Wünsche je Browserprofil</label>
       <input id="maxOpen" name="maxOpen" type="number" required min="${bounds.maxOpen.min}" max="${bounds.maxOpen.max}" value="${values.maxOpen}">
-      <p>Eingegangene und vorgemerkte Wünsche zählen als offen.</p>
+      <p>Eingegangene und vorgemerkte Wünsche zählen als offen. Mehrere Tabs desselben Browserprofils teilen sich das Limit.</p>
       <label for="cooldownSeconds">Mindestabstand in Sekunden</label>
       <input id="cooldownSeconds" name="cooldownSeconds" type="number" required min="${bounds.cooldownSeconds.min}" max="${bounds.cooldownSeconds.max}" value="${values.cooldownSeconds}">
       <p>Ab dem letzten gesendeten Wunsch. Mit 0 entfällt der Mindestabstand.</p>

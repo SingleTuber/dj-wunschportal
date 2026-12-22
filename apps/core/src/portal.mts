@@ -4,17 +4,29 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createMusicRequestStore } from "./music-requests.mjs";
-import { createEventStore } from "./events.mjs";
+import { createEventStore, transaction } from "./events.mjs";
 import { parseLimits } from "../../shared/limits.mjs";
 import { HttpError, readForm, reply, songFields } from "../../shared/portal-http.mjs";
+
+function initialize(db: DatabaseSync) {
+  try {
+    // Roll back schema upgrades too if the legacy event cannot be selected.
+    return transaction(db, () => ({
+      store: createMusicRequestStore(db),
+      events: createEventStore(db, process.env.MWP_EVENT_ID?.trim() || undefined)
+    }));
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
 
 export function openPortal() {
   const path = process.env.MWP_DB_PATH || join(homedir(), ".dj-wunschportal", "portal.sqlite");
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path);
   db.exec("PRAGMA busy_timeout = 3000");
-  const store = createMusicRequestStore(db);
-  const events = createEventStore(db, process.env.MWP_EVENT_ID?.trim() || undefined);
+  const { store, events } = initialize(db);
   const listeners = new Set<ServerResponse>();
   const guestListeners = new Map<ServerResponse, string | undefined>();
 

@@ -99,7 +99,7 @@ test('Übernahme, Neustart und atomare Bereinigung einer Veranstaltung', () => {
     legacy.add({ ...song, title: 'Offen' })
     legacy.setPaused(eventId, true)
     legacy.add({ ...song, eventId: 'anderer Bestand' })
-    const events = createEventStore(db)
+    const events = createEventStore(db, eventId)
     const event = events.current()
     assert.equal(event.name, eventId)
     assert.equal(legacy.isPaused(event.id), true)
@@ -263,5 +263,32 @@ test('CORE-06-Bestand, individuelle Limits und Sperrfrist überstehen Neustart b
   } finally {
     db?.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Mehrere Altveranstaltungen benötigen auch beim früheren Standardnamen eine bewusste Auswahl', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    const store = createMusicRequestStore(db)
+    store.add({ eventId: 'Lokale Veranstaltung', title: 'Alt', artist: 'Band' })
+    store.setPaused('Zweite', true)
+    store.setLimits('Zweite', { maxOpen: 4, cooldownSeconds: 30 })
+    for (const name of [undefined, 'Unbekannt']) {
+      assert.throws(() => createEventStore(db, name), /MWP_EVENT_ID/)
+      assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='active_event'").get(), undefined)
+      assert.equal(store.isPaused('Zweite'), true)
+      assert.equal(store.listForEvent('Lokale Veranstaltung').length, 1)
+    }
+    const events = createEventStore(db, 'Zweite')
+    const event = events.current()
+    assert.equal(event.name, 'Zweite')
+    assert.deepEqual(store.limits(event.id), { maxOpen: 4, cooldownSeconds: 30 })
+    assert.equal(store.isPaused(event.id), true)
+    assert.equal(createEventStore(db, 'Lokale Veranstaltung').current().id, event.id)
+    assert.equal(events.end(event.id), true)
+    assert.equal(createEventStore(db, 'Lokale Veranstaltung').current(), null)
+    assert.equal(store.listForEvent('Lokale Veranstaltung').length, 1)
+  } finally {
+    db.close()
   }
 })

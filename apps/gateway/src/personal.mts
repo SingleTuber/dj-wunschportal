@@ -36,18 +36,18 @@ export function setGuest(res: ServerResponse, guest?: ReturnType<typeof identity
     "; Max-Age=" + (guest ? 86400 : 0));
 }
 
-export function personal({ eventId, wishes = [] }: Intake, primary = false) {
+export function personal({ eventId, wishes = [] }: Intake, primary = false, newGuest = false) {
   const items = wishes.map(({ title, artist, status }) => {
     const [label, text] = messages[status];
     return `<li><div><strong>${escapeHtml(title)} · ${escapeHtml(artist)}</strong>
       <b class="${status}">${label}</b> <span>${text}</span></div></li>`;
   }).join("");
-  return `<section id="mine" data-event="${escapeHtml(eventId)}"${items ? "" : " hidden"}>
+  return `<section id="mine" data-event="${escapeHtml(eventId)}"${newGuest ? " data-new-guest" : ""}${items ? "" : " hidden"}>
     ${primary ? "<h1>Deine Musikwünsche</h1>" : "<h2>Deine Musikwünsche</h2>"}<ul aria-live="polite" aria-relevant="additions text">${items}</ul>
     <a href="/wunsch">Aktualisieren</a></section>`;
 }
 
-const fullMessage = "Du hast das Limit für offene Wünsche erreicht. Der Sendebutton wird wieder aktiv, sobald du einen weiteren Wunsch einreichen kannst.";
+const fullMessage = "Du hast das Limit für offene Wünsche erreicht. Vorgemerkte Wünsche zählen mit. Du kannst wieder senden, sobald du unter dem Limit bist und die Wartezeit abgelaufen ist.";
 const waitMessage = "Du kannst deinen nächsten Wunsch in ";
 
 export function limitNotice({ restriction, paused }: Intake) {
@@ -89,7 +89,7 @@ function updateForm(paused, restriction) {
 }
 if (form && Number(limit.dataset.wait)) updateForm(!notice.hidden, { waitSeconds: Number(limit.dataset.wait) });
 let previous;
-follow("/wunsch/aktuell", (event, events) => {
+const reconnectGuest = follow("/wunsch/aktuell", (event, events) => {
   const { eventId, paused, restriction, wishes = [] } = JSON.parse(event.data);
   if (eventId !== currentId) {
     events.close();
@@ -119,4 +119,25 @@ follow("/wunsch/aktuell", (event, events) => {
   });
   mine.querySelector("ul").replaceChildren(...items);
   mine.hidden = !items.length;
-});`;
+});
+
+// A second first visit can replace the HttpOnly cookie after our stream opened.
+// Never share identifiers or wishes. The server reads the current cookie on connect.
+if (mine) {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") reconnectGuest();
+  });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) reconnectGuest();
+  });
+  try {
+    const channel = new BroadcastChannel("mwp-guest");
+    channel.onmessage = event => {
+      if (event.data === "refresh") reconnectGuest();
+    };
+    if (mine.dataset.newGuest !== undefined) channel.postMessage("refresh");
+  } catch {
+    // Browsers without cross-tab messaging can still resync on return.
+    window.addEventListener("focus", reconnectGuest);
+  }
+}`;

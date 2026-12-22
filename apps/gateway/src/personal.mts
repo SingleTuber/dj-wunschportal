@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Restriction } from "../../shared/limits.mjs";
 import { escapeHtml } from "../../shared/page.mjs";
 
 const messages = {
@@ -10,7 +11,7 @@ const messages = {
 };
 
 interface Wish { title: string; artist: string; status: keyof typeof messages }
-export interface Intake { eventId: string; paused: boolean; wishes?: Wish[] }
+export interface Intake { eventId: string; paused: boolean; restriction?: Restriction; wishes?: Wish[] }
 
 const attributes = "Path=/wunsch; HttpOnly; SameSite=Lax";
 
@@ -45,27 +46,58 @@ export function personal({ eventId, wishes = [] }: Intake, primary = false) {
     <a href="/wunsch">Aktualisieren</a></section>`;
 }
 
+const fullMessage = "Du hast das Limit für offene Wünsche erreicht. Der Sendebutton wird wieder aktiv, sobald du einen weiteren Wunsch einreichen kannst.";
+const waitMessage = "Du kannst deinen nächsten Wunsch in ";
+
+export function limitNotice({ restriction, paused }: Intake) {
+  const wait = restriction && "waitSeconds" in restriction ? restriction.waitSeconds : 0;
+  const text = wait ? waitMessage + wait + " s senden." : restriction ? fullMessage : "";
+  return `<p id="limit" class="pause" data-wait="${wait}"${!text || paused ? " hidden" : ""}>${text}</p>
+    ${restriction ? '<noscript><a href="/wunsch">Erneut prüfen</a></noscript>' : ""}`;
+}
+
 export const submissionScript = `
 const messages = ${JSON.stringify(messages)};
 const form = document.querySelector("form");
 const mine = document.querySelector("#mine");
 const currentId = mine?.dataset.event ?? "";
 const notice = document.querySelector("#pause");
+const limit = document.querySelector("#limit");
+let timer;
+function updateForm(paused, restriction) {
+  if (!form) return;
+  clearTimeout(timer);
+  notice.hidden = !paused;
+  if (!paused) form.hidden = false;
+  const button = form.querySelector("button");
+  const until = performance.now() + (restriction?.waitSeconds ?? 0) * 1000;
+  function refresh() {
+    const seconds = Math.ceil((until - performance.now()) / 1000);
+    const full = restriction?.full;
+    button.disabled = paused || !!full || seconds > 0;
+    limit.hidden = paused || !button.disabled;
+    if (limit.hidden) return;
+    if (full) {
+      limit.textContent = ${JSON.stringify(fullMessage)};
+      return;
+    }
+    limit.textContent = ${JSON.stringify(waitMessage)} + seconds + " s senden.";
+    timer = setTimeout(refresh, 1000);
+  }
+  refresh();
+}
+if (form && Number(limit.dataset.wait)) updateForm(!notice.hidden, { waitSeconds: Number(limit.dataset.wait) });
 const events = new EventSource("/wunsch/aktuell");
 let previous;
 events.onmessage = event => {
-  const { eventId, paused, wishes = [] } = JSON.parse(event.data);
+  const { eventId, paused, restriction, wishes = [] } = JSON.parse(event.data);
   if (eventId !== currentId) {
     events.close();
     mine?.remove();
     location.replace("/wunsch");
     return;
   }
-  if (form) {
-    notice.hidden = !paused;
-    form.querySelector("button").disabled = paused;
-    if (!paused) form.hidden = false;
-  }
+  updateForm(paused, restriction);
   if (!mine) return;
   const snapshot = JSON.stringify(wishes);
   if (snapshot === previous) return;

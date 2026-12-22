@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createMusicRequestStore } from "./music-requests.mjs";
 import { createEventStore } from "./events.mjs";
+import { parseLimits } from "../../shared/limits.mjs";
 import { HttpError, readForm, reply, songFields } from "../../shared/portal-http.mjs";
 
 export function openPortal() {
@@ -21,6 +22,7 @@ export function openPortal() {
     const event = events.current();
     return JSON.stringify({
       eventId: event?.id ?? "", paused: event ? store.isPaused(event.id) : false,
+      restriction: guestHash && event ? store.restriction(event.id, guestHash) : undefined,
       wishes: guestHash && event ? store.forGuest(event.id, guestHash) : undefined
     });
   }
@@ -69,6 +71,22 @@ export function openPortal() {
         res.writeHead(204).end();
         return;
       }
+      if (req.method === "POST" && req.url === "/submissions/limits") {
+        const form = await readForm(req);
+        const limits = parseLimits(form);
+        if (!limits || form.getAll("eventId").length !== 1) {
+          throw new HttpError(400, "Bitte prüfe die Eingaben für die Wunschlimits.");
+        }
+        const id = form.get("eventId")!;
+        const saved = events.withActive(id, () => {
+          store.setLimits(id, limits);
+          return true;
+        });
+        if (!saved) throw stale();
+        notify(true);
+        res.writeHead(204).end();
+        return;
+      }
       if (req.method === "POST" && (req.url === "/submissions/pause" || req.url === "/submissions/resume")) {
         const paused = req.url === "/submissions/pause";
         const id = (await readForm(req)).get("eventId") ?? "";
@@ -82,11 +100,13 @@ export function openPortal() {
         const form = await readForm(req);
         const fields = songFields(form);
         const eventId = form.get("eventId") ?? "";
+        if (!guestHash) throw new HttpError(400, "Die Gastkennung fehlt.");
         const result = events.withActive(eventId, () => store.add({ ...fields, eventId, guestHash }));
         if (result === undefined) throw stale();
         if (result === null) throw new HttpError(409, "Die Wunschannahme ist pausiert.");
         if (result === "open") throw new HttpError(422, "Dieser Song wurde für diese Veranstaltung schon eingereicht.");
         if (result === "played") throw new HttpError(422, "Der DJ hat diesen Song bei dieser Veranstaltung schon gespielt.");
+        if (typeof result === "object") throw new HttpError(429, "Dein Wunsch wurde noch nicht gesendet.");
         notify(false, guestHash);
         return reply(res, 201, JSON.stringify({ id: result }), "application/json");
       }
@@ -94,7 +114,7 @@ export function openPortal() {
         const event = events.current();
         const list = event && {
           event, paused: store.isPaused(event.id),
-          ...store.forDj(event.id)
+          limits: store.limits(event.id), ...store.forDj(event.id)
         };
         return reply(res, 200, JSON.stringify(list), "application/json");
       }

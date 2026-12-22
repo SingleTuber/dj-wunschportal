@@ -1,3 +1,4 @@
+import { bounds, type Limits } from "../../shared/limits.mjs";
 import { guestCode, guestCodePage } from "./guest-code.mjs";
 import { startHealthServer } from "../../shared/health-server.mjs";
 import { callCore, relayEvents } from "../../shared/core-client.mjs";
@@ -5,7 +6,7 @@ import { escapeHtml, page } from "../../shared/page.mjs";
 import { checkLocalRequest, HttpError, readForm, redirect, reply } from "../../shared/portal-http.mjs";
 
 interface Song { id: number; title: string; artist: string; status: string }
-interface DjList { event: { id: string; name: string }; paused: boolean; open: Song[]; played: Song[]; rejected: Song[] }
+interface DjList { event: { id: string; name: string }; paused: boolean; limits: Limits; open: Song[]; played: Song[]; rejected: Song[] }
 
 function eventField(id: string) {
   return `<input type="hidden" name="eventId" value="${escapeHtml(id)}">`;
@@ -42,11 +43,28 @@ function panel(list: DjList | null) {
         <button class="${list.paused ? "" : "quiet"}">${list.paused ? "Wieder öffnen" : "Pausieren"}</button>
       </form>
     </div>
+    <p><a href="/limits">Wunschlimits</a> · Max. ${list.limits.maxOpen} offen pro Gast · ${list.limits.cooldownSeconds} s Abstand</p>
     <div class="row"><h2>Offen (${list.open.length})</h2><a href="/">Aktualisieren</a></div>
     ${list.open.length ? "<ul>" + items(list.open, id) + "</ul>" : "<p>Aktuell sind keine Wünsche offen.</p>"}
     <details><summary>Gespielt (${list.played.length})</summary><ul>${items(list.played)}</ul></details>
     <details><summary>Abgelehnt (${list.rejected.length})</summary><ul>${items(list.rejected)}</ul></details>
     <a class="end-link" href="/veranstaltung/${id}/beenden">Veranstaltung beenden</a>`;
+}
+
+function limitSettings({ event, limits }: DjList) {
+  return page("Wunschlimits", `<section><h1>Wunschlimits</h1>
+    <strong>${escapeHtml(event.name)}</strong>
+    <p>Änderungen gelten sofort für diese Veranstaltung. Bereits eingegangene Wünsche bleiben erhalten.</p>
+    <form method="post" action="/limits">
+      ${eventField(event.id)}
+      <label for="maxOpen">Offene Wünsche pro Gast</label>
+      <input id="maxOpen" name="maxOpen" type="number" required min="${bounds.maxOpen.min}" max="${bounds.maxOpen.max}" value="${limits.maxOpen}">
+      <p>Eingegangene und vorgemerkte Wünsche zählen als offen.</p>
+      <label for="cooldownSeconds">Mindestabstand in Sekunden</label>
+      <input id="cooldownSeconds" name="cooldownSeconds" type="number" required min="${bounds.cooldownSeconds.min}" max="${bounds.cooldownSeconds.max}" value="${limits.cooldownSeconds}">
+      <p>Ab dem letzten gesendeten Wunsch. Mit 0 entfällt der Mindestabstand.</p>
+      <div class="row"><a href="/">Abbrechen</a><button>Speichern</button></div>
+    </form></section>`);
 }
 
 function confirmation(list: DjList) {
@@ -92,6 +110,11 @@ async function loadList(): Promise<DjList | null> {
 
 startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res) => {
   checkLocalRequest(req);
+  if (req.method === "GET" && req.url === "/limits") {
+    const list = await loadList();
+    if (!list) return redirect(res, "/");
+    return reply(res, 200, limitSettings(list), "text/html");
+  }
   if (req.method === "GET" && req.url === "/qr") {
     return reply(res, 200, guestCodePage(), "text/html");
   }
@@ -117,6 +140,7 @@ startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res
     const routes = new Map([
       ["/veranstaltung/starten", "/event/start"],
       ["/veranstaltung/beenden", "/event/end"],
+      ["/limits", "/submissions/limits"],
       ["/annahme/pausieren", "/submissions/pause"],
       ["/annahme/oeffnen", "/submissions/resume"]
     ]);

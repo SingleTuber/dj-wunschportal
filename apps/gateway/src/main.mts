@@ -2,7 +2,7 @@ import { startHealthServer } from "../../shared/health-server.mjs";
 import { callCore, relayEvents } from "../../shared/core-client.mjs";
 import { escapeHtml, page } from "../../shared/page.mjs";
 import { checkLocalRequest, HttpError, readForm, redirect, reply, songFields } from "../../shared/portal-http.mjs";
-import { forEvent, personal, readGuest, setGuest, submissionScript, type Intake } from "./personal.mjs";
+import { forEvent, limitNotice, personal, readGuest, setGuest, submissionScript, type Intake } from "./personal.mjs";
 
 function guest(state: Intake, form = new URLSearchParams(), error = "") {
   const { eventId, paused } = state;
@@ -21,7 +21,8 @@ function guest(state: Intake, form = new URLSearchParams(), error = "") {
     ${error ? '<p class="error" role="alert">' + escapeHtml(error) + '</p>' : ''}
     <label for="title">Titel</label><input id="title" name="title" required maxlength="200" value="${value("title")}">
     <label for="artist">Interpret</label><input id="artist" name="artist" required maxlength="200" value="${value("artist")}">
-    <button class="submit"${paused ? " disabled" : ""}>Wunsch senden</button></form></section>${personal(state)}`, "/annahme.js");
+    ${limitNotice(state)}
+    <button class="submit"${paused || state.restriction ? " disabled" : ""}>Wunsch senden</button></form></section>${personal(state)}`, "/annahme.js");
 }
 
 startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req, res) => {
@@ -57,9 +58,15 @@ startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req,
     const eventId = form.get("eventId") ?? "";
     try {
       const fields = songFields(form);
-      const owner = forEvent(visitor, eventId);
-      await callCore("/requests", "POST", new URLSearchParams({ ...fields, eventId }), owner.hash);
-      setGuest(res, owner);
+      if (!visitor || !visitor.value.startsWith(eventId + ".")) {
+        const state = await load();
+        if (!eventId || eventId !== state.eventId) throw new HttpError(412, "Veranstaltung gewechselt.");
+        return reply(res, 400, page("Gastseite öffnen", `<section><h1>Wunsch nicht gesendet</h1>
+          <p>Bitte erlaube Cookies und öffne das Gastformular erneut.</p>
+          <a class="action" href="/wunsch">Gastformular öffnen</a></section>`), "text/html");
+      }
+      await callCore("/requests", "POST", new URLSearchParams({ ...fields, eventId }), visitor.hash);
+      setGuest(res, visitor);
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
       const state = await load();
@@ -67,6 +74,9 @@ startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req,
         return reply(res, 412, page("Veranstaltung gewechselt", `<section><h1>Wunsch nicht gesendet</h1>
           <p>Das Formular gehört zu keiner aktiven Veranstaltung mehr.</p>
           <a class="action" href="/wunsch">Gastseite neu öffnen</a></section>`), "text/html");
+      }
+      if (error.status === 429 && state.restriction && "waitSeconds" in state.restriction) {
+        res.setHeader("Retry-After", String(state.restriction.waitSeconds));
       }
       const paused = error.status === 409;
       const message = paused ? "Dein Wunsch wurde nicht gesendet. Sende ihn nach der Pause erneut." : error.message;

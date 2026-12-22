@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { bounds, defaults, type Limits, type Restriction } from '../../shared/limits.mjs'
 import { transaction } from './events.mjs'
 
 interface NewMusicRequest {
@@ -19,7 +20,7 @@ function songKey(value: string) {
   return value.normalize('NFC').trim().replace(/\s+/gu, ' ').toLowerCase()
 }
 
-export function createMusicRequestStore(db: DatabaseSync) {
+export function createMusicRequestStore(db: DatabaseSync, now: () => number = Date.now) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS music_requests (
       id INTEGER PRIMARY KEY,
@@ -53,6 +54,17 @@ export function createMusicRequestStore(db: DatabaseSync) {
     if (!columns.some(column => column.name === 'guest_hash')) {
       db.exec('ALTER TABLE music_requests ADD COLUMN guest_hash TEXT')
     }
+    if (!columns.some(column => column.name === 'submitted_ms')) {
+      // Older requests count towards the cap, but have no known submission time.
+      db.exec('ALTER TABLE music_requests ADD COLUMN submitted_ms INTEGER')
+    }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS submission_limits (
+        event_id TEXT PRIMARY KEY NOT NULL,
+        max_open INTEGER NOT NULL CHECK (max_open BETWEEN ${bounds.maxOpen.min} AND ${bounds.maxOpen.max}),
+        cooldown_seconds INTEGER NOT NULL CHECK (cooldown_seconds BETWEEN ${bounds.cooldownSeconds.min} AND ${bounds.cooldownSeconds.max})
+      ) STRICT
+    `)
     db.exec('CREATE INDEX IF NOT EXISTS requests_by_guest ON music_requests(event_id, guest_hash)')
   })
   db.function('song_key', { deterministic: true }, value => songKey(String(value)))
@@ -62,6 +74,34 @@ export function createMusicRequestStore(db: DatabaseSync) {
     FROM music_requests
     WHERE event_id = ? AND song_key(title) = ? AND song_key(artist) = ?
   `)
+  const readLimits = db.prepare('SELECT max_open, cooldown_seconds FROM submission_limits WHERE event_id = ?')
+  const saveLimits = db.prepare(`
+    INSERT INTO submission_limits (event_id, max_open, cooldown_seconds) VALUES (?, ?, ?)
+    ON CONFLICT(event_id) DO UPDATE SET max_open = excluded.max_open, cooldown_seconds = excluded.cooldown_seconds
+  `)
+  const usage = db.prepare(`
+    SELECT COUNT(*) FILTER (WHERE status IN ('received', 'reserved')) AS active,
+           MAX(submitted_ms) AS latest
+    FROM music_requests WHERE event_id = ? AND guest_hash = ?
+  `)
+
+  function limits(eventId: string): Limits {
+    const row = readLimits.get(eventId)
+    return row ? { maxOpen: Number(row.max_open), cooldownSeconds: Number(row.cooldown_seconds) } : { ...defaults }
+  }
+
+  function restriction(eventId: string, guestHash: string, at = now()): Restriction | undefined {
+    const { maxOpen, cooldownSeconds } = limits(eventId)
+    const row = usage.get(eventId, guestHash)!
+    if (Number(row.active) >= maxOpen) return { full: true }
+    if (row.latest !== null) {
+      const elapsed = Math.max(0, at - Number(row.latest))
+      const waitSeconds = cooldownSeconds - Math.floor(elapsed / 1000)
+      if (waitSeconds > 0) return { waitSeconds }
+    }
+    return undefined
+  }
+
   const paused = db.prepare('SELECT 1 FROM paused_submissions WHERE event_id = ?')
   const pause = db.prepare('INSERT OR IGNORE INTO paused_submissions (event_id) VALUES (?)')
   const resume = db.prepare('DELETE FROM paused_submissions WHERE event_id = ?')
@@ -80,8 +120,8 @@ export function createMusicRequestStore(db: DatabaseSync) {
   // Older databases require a value in table_id. Leave it empty for shared requests.
   const legacy = db.prepare("PRAGMA table_info(music_requests)").all().some(column => column.name === 'table_id')
   const insert = db.prepare(legacy
-    ? "INSERT INTO music_requests (event_id, table_id, title, artist, guest_hash) VALUES (?, '', ?, ?, ?)"
-    : "INSERT INTO music_requests (event_id, title, artist, guest_hash) VALUES (?, ?, ?, ?)")
+    ? "INSERT INTO music_requests (event_id, table_id, title, artist, guest_hash, submitted_ms) VALUES (?, '', ?, ?, ?, ?)"
+    : "INSERT INTO music_requests (event_id, title, artist, guest_hash, submitted_ms) VALUES (?, ?, ?, ?, ?)")
   const list = db.prepare(`
     SELECT id, event_id AS eventId, title, artist
     FROM music_requests
@@ -97,6 +137,11 @@ export function createMusicRequestStore(db: DatabaseSync) {
 
   return {
     changeStatus,
+    limits,
+    restriction,
+    setLimits(eventId: string, settings: Limits) {
+      saveLimits.run(eventId, settings.maxOpen, settings.cooldownSeconds)
+    },
     forGuest(eventId: string, guestHash: string) {
       return personal.all(eventId, guestHash)
     },
@@ -119,12 +164,17 @@ export function createMusicRequestStore(db: DatabaseSync) {
       const eventId = required(request.eventId, 'Veranstaltung')
       const title = required(request.title, 'Titel')
       const artist = required(request.artist, 'Interpret')
-      // Serialize the pause check, duplicate check and write across connections.
+      // Keep the limit checks and insert in one write transaction, even across tabs.
       return transaction(db, () => {
         if (paused.get(eventId)) return null
         const played = duplicate.get(eventId, songKey(title), songKey(artist))?.played
-        if (played === null) return Number(insert.run(eventId, title, artist, request.guestHash ?? null).lastInsertRowid)
-        return played === 1 ? 'played' : 'open'
+        if (played !== null) return played === 1 ? 'played' : 'open'
+        const at = now()
+        if (request.guestHash) {
+          const blocked = restriction(eventId, request.guestHash, at)
+          if (blocked) return blocked
+        }
+        return Number(insert.run(eventId, title, artist, request.guestHash ?? null, at).lastInsertRowid)
       })
     },
     markPlayed(eventId: string, id: number) {

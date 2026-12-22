@@ -44,6 +44,7 @@ export function createEventStore(db: DatabaseSync, previousName = "Lokale Verans
       (SELECT id FROM music_requests WHERE event_id = ?)
   `);
   const clearRequests = db.prepare("DELETE FROM music_requests WHERE event_id = ?");
+  const clearLimits = db.prepare("DELETE FROM submission_limits WHERE event_id = ?");
   const clearPause = db.prepare("DELETE FROM paused_submissions WHERE event_id = ?");
   const clearEvent = db.prepare("DELETE FROM active_event WHERE id = ?");
 
@@ -66,6 +67,7 @@ export function createEventStore(db: DatabaseSync, previousName = "Lokale Verans
         clearPlayed.run(id);
         clearRequests.run(id);
         clearPause.run(id);
+        clearLimits.run(id);
         clearEvent.run(id);
         return true;
       });

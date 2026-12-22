@@ -31,8 +31,16 @@ async function launch(t, path = ":memory:") {
   return { guest, admin, guestUrl: guest + "/wunsch" };
 }
 
-function postForm(url, body, origin = new URL(url).origin) {
-  return fetch(url, { method: "POST", headers: { origin }, body: new URLSearchParams(body),
+async function postForm(url, body, origin = new URL(url).origin) {
+  // Independent form submissions start with a fresh browser. newGuest keeps one identity across requests.
+  const headers = { origin };
+  if (new URL(url).pathname === "/wunsch") {
+    const page = await fetch(url);
+    const cookie = page.headers.get("set-cookie");
+    if (cookie) headers.cookie = cookie.split(";")[0];
+    await page.body.cancel();
+  }
+  return fetch(url, { method: "POST", headers, body: new URLSearchParams(body),
     redirect: "manual", signal: AbortSignal.timeout(5000) });
 }
 
@@ -352,7 +360,9 @@ test("Ein gemeinsamer QR-Code bleibt beim Veranstaltungswechsel gültig", { time
     const eventId = await currentId(guestUrl);
     const song = { title: "Test", artist: "Band", eventId, tableId: "Tisch 99" };
     assert.equal((await postForm(guestUrl, song)).status, 303);
-    assert.equal((await postForm(guest + "/tisch/1", song)).status, 422);
+    // The old table URL cannot submit without the cookie scoped to /wunsch.
+    assert.equal((await postForm(guest + "/tisch/1", song)).status, 400);
+    assert.equal((await postForm(guestUrl, song)).status, 422);
     const list = await (await fetch(admin + "/")).text();
     assert.match(list, /Offen \(1\)/);
     assert.doesNotMatch(list, /Tisch|tisch-1/);
@@ -399,6 +409,7 @@ test("Zwei Gäste erhalten live nur ihre eigenen Wünsche mit genau vier möglic
   const a = await newGuest(portal);
   const b = await newGuest(portal);
   assert.notEqual(a.cookie, b.cookie);
+  assert.equal((await post(admin + "/limits", { maxOpen: 3, cooldownSeconds: 0 })).status, 303);
   const nextA = await watchIntake(t, guest, a.cookie);
   const nextB = await watchIntake(t, guest, b.cookie);
   const empty = { eventId, paused: false, wishes: [] };
@@ -474,4 +485,78 @@ test("Veranstaltungsende leert die persönliche Ansicht und wechselt die Gastken
   assert.equal((await post(admin + "/wuensche/1/ablehnen")).status, 412);
   assert.doesNotMatch(await a.view(), /Samstag/);
   assert.match(await b.view(), /Eingegangen/);
+});
+
+test("Mindestabstand gilt nur für den eigenen Gast, Entwurf bleibt bei 429 erhalten", { timeout: 20000 }, async t => {
+  const portal = await activePortal(t);
+  const a = await newGuest(portal);
+  const b = await newGuest(portal);
+  assert.equal((await a.submit("A")).status, 303);
+  const blocked = await a.submit("A & B");
+  assert.equal(blocked.status, 429);
+  const retry = Number(blocked.headers.get("retry-after"));
+  assert.ok(retry > 0 && retry <= 60);
+  const html = await blocked.text();
+  assert.match(html, /value="A &amp; B"/);
+  assert.match(html, /nächsten Wunsch in/);
+  assert.match(html, /class="submit" disabled/);
+  assert.equal((await b.submit("B")).status, 303);
+  const missing = await fetch(portal.guestUrl, {
+    method: "POST", headers: { origin: portal.guest }, redirect: "manual",
+    body: new URLSearchParams({ eventId: portal.eventId, title: "Ohne Cookie", artist: "Band" })
+  });
+  assert.equal(missing.status, 400);
+  const dj = await (await fetch(portal.admin + "/liste")).text();
+  assert.match(dj, /Offen \(2\)/);
+  assert.doesNotMatch(dj, /Ohne Cookie|A &amp; B/);
+});
+
+test("Nur der DJ darf gültige Wunschlimits für die aktive Veranstaltung ändern", { timeout: 20000 }, async t => {
+  const { guest, admin, eventId, post } = await activePortal(t);
+  const url = admin + "/limits";
+  const values = { maxOpen: 4, cooldownSeconds: 30 };
+  assert.equal((await fetch(guest + "/limits")).status, 404);
+  assert.equal((await post(guest + "/limits", values)).status, 404);
+  assert.equal((await post(url, values, guest)).status, 403);
+  for (const invalid of [{ maxOpen: 0 }, { maxOpen: 51 }, { maxOpen: "2.5" }, { cooldownSeconds: -1 },
+    { cooldownSeconds: 3601 }, { cooldownSeconds: "" }, { cooldownSeconds: "1e2" }]) {
+    assert.equal((await post(url, { ...values, ...invalid })).status, 400);
+  }
+  const repeated = new URLSearchParams({ ...values, eventId });
+  repeated.append("maxOpen", "2");
+  assert.equal((await postForm(url, repeated)).status, 400);
+  const initial = await (await fetch(url)).text();
+  assert.match(initial, /name="maxOpen"[^>]*value="3"/);
+  assert.match(initial, /name="cooldownSeconds"[^>]*value="60"/);
+  assert.equal((await post(url, values)).status, 303);
+  assert.match(await (await fetch(url)).text(), /name="maxOpen"[^>]*value="4"/);
+  assert.equal((await post(admin + "/veranstaltung/beenden", { confirm: "yes" })).status, 303);
+  assert.equal((await postForm(admin + "/veranstaltung/starten", { name: "Neu" })).status, 303);
+  assert.equal((await post(url, values)).status, 412);
+  assert.match(await (await fetch(url)).text(), /name="cooldownSeconds"[^>]*value="60"/);
+});
+
+test("Parallele Tabs, live geänderte Limits und Freigabe bei Ablehnung", { timeout: 20000 }, async t => {
+  const portal = await activePortal(t);
+  const { admin, guest, post } = portal;
+  const a = await newGuest(portal);
+  const settings = maxOpen => post(admin + "/limits", { maxOpen, cooldownSeconds: 0 });
+  assert.equal((await a.submit("Erster")).status, 303);
+  const next = await watchIntake(t, guest, a.cookie);
+  assert.ok((await next()).restriction.waitSeconds > 0);
+  assert.equal((await settings(2)).status, 303);
+  assert.equal((await next()).restriction, undefined);
+  const pair = await Promise.all([a.submit("Zweiter"), a.submit("Dritter")]);
+  assert.deepEqual(pair.map(r => r.status).sort(), [303, 429]);
+  const full = await next();
+  assert.deepEqual(full.restriction, { full: true });
+  assert.equal(full.wishes.length, 2);
+  assert.equal((await settings(1)).status, 303);
+  assert.equal((await next()).wishes.length, 2);
+  assert.match(await a.view(), /Limit für offene Wünsche erreicht/);
+  assert.equal((await post(admin + "/wuensche/1/ablehnen")).status, 303);
+  assert.deepEqual((await next()).restriction, { full: true });
+  assert.equal((await post(admin + "/wuensche/2/gespielt")).status, 303);
+  assert.equal((await next()).restriction, undefined);
+  assert.equal((await a.submit("Wieder frei")).status, 303);
 });

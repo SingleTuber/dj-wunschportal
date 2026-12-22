@@ -148,6 +148,7 @@ test('Persönliche Status überstehen Neustart und werden mit der Veranstaltung 
     const guestHash = 'a'.repeat(64)
     const song = { eventId, artist: 'Band', title: 'Altbestand' }
     store.add(song)
+    store.setLimits(eventId, { maxOpen: 3, cooldownSeconds: 0 })
     const first = store.add({ ...song, title: 'Eins', guestHash })
     const second = store.add({ ...song, title: 'Zwei', guestHash })
     store.changeStatus(eventId, first, 'reserved')
@@ -166,6 +167,99 @@ test('Persönliche Status überstehen Neustart und werden mit der Veranstaltung 
     assert.equal(reopened.forDj(eventId).rejected.length, 1)
     assert.equal(createEventStore(db).end(eventId), true)
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM music_requests WHERE guest_hash IS NOT NULL').get().n, 0)
+  } finally {
+    db?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('60 Sekunden ab Erfolg, keine Verlängerung durch Fehler, Pause oder Statuswechsel', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    let ms = 0
+    const store = createMusicRequestStore(db, () => ms)
+    const request = { eventId: 'abend', guestHash: 'A', title: 'Eins', artist: 'Band' }
+    const next = { ...request, title: 'Zwei' }
+    const id = store.add(request)
+    assert.equal(typeof id, 'number')
+    assert.deepEqual(store.limits('abend'), { maxOpen: 3, cooldownSeconds: 60 })
+    ms = 10000
+    assert.deepEqual(store.add(next), { waitSeconds: 50 })
+    assert.equal(store.add(request), 'open')
+    assert.throws(() => store.add({ ...request, title: '' }), /Titel fehlt/)
+    store.setPaused('abend', true)
+    assert.equal(store.add(next), null)
+    store.setPaused('abend', false)
+    store.changeStatus('abend', id, 'rejected')
+    ms = 59999
+    assert.deepEqual(store.add(next), { waitSeconds: 1 })
+    assert.equal(typeof store.add({ ...next, guestHash: 'B', title: 'Anderer Gast' }), 'number')
+    assert.equal(typeof store.add({ ...next, eventId: 'andere' }), 'number')
+    ms = 60000
+    assert.equal(typeof store.add(next), 'number')
+    assert.deepEqual(store.restriction('abend', 'A'), { waitSeconds: 60 })
+  } finally {
+    db.close()
+  }
+})
+
+test('Drei gleichzeitig offene Wünsche inklusive Vormerkungen, kein Gesamtlimit', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    let ms = 0
+    const store = createMusicRequestStore(db, () => ms)
+    const add = title => store.add({ title, artist: 'Band', guestHash: 'A', eventId: 'abend' })
+    const first = add('Eins')
+    store.changeStatus('abend', first, 'reserved')
+    ms += 60000
+    const second = add('Zwei')
+    ms += 60000
+    assert.equal(typeof add('Drei'), 'number')
+    ms += 60000
+    assert.deepEqual(add('Vier'), { full: true })
+    store.changeStatus('abend', first, 'played')
+    assert.equal(typeof add('Vier'), 'number')
+    store.changeStatus('abend', second, 'rejected')
+    assert.deepEqual(add('Fünf'), { waitSeconds: 60 })
+    ms += 60000
+    assert.equal(typeof add('Fünf'), 'number')
+    assert.equal(store.forGuest('abend', 'A').length, 5)
+    assert.equal(store.forDj('abend').open.length, 3)
+  } finally {
+    db.close()
+  }
+})
+
+test('CORE-06-Bestand, individuelle Limits und Sperrfrist überstehen Neustart bis zum Eventende', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mwp-limits-'))
+  let db
+  try {
+    const file = join(dir, 'test.sqlite')
+    db = new DatabaseSync(file)
+    db.exec(`CREATE TABLE music_requests (id INTEGER PRIMARY KEY, event_id TEXT NOT NULL,
+      title TEXT NOT NULL, artist TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'received', guest_hash TEXT);
+      INSERT INTO music_requests VALUES (1, 'Alt', 'Bestand', 'Band', 'reserved', 'A')`)
+    const store = createMusicRequestStore(db, () => 5000)
+    const eventId = createEventStore(db).current().id
+    const request = { eventId, guestHash: 'A', title: 'Neu', artist: 'Band' }
+    store.setLimits(eventId, { maxOpen: 1, cooldownSeconds: 90 })
+    assert.deepEqual(store.add(request), { full: true })
+    store.changeStatus(eventId, 1, 'played')
+    const id = store.add(request)
+    assert.equal(typeof id, 'number')
+    store.changeStatus(eventId, id, 'played')
+    db.close()
+    db = undefined
+    db = new DatabaseSync(file)
+    const reopened = createMusicRequestStore(db, () => 15000)
+    const events = createEventStore(db)
+    assert.deepEqual(reopened.limits(eventId), { maxOpen: 1, cooldownSeconds: 90 })
+    assert.deepEqual(reopened.restriction(eventId, 'A'), { waitSeconds: 80 })
+    assert.equal(events.end(eventId), true)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM submission_limits').get().n, 0)
+    assert.equal(reopened.restriction(eventId, 'A'), undefined)
+    events.start('Neuer Abend')
+    assert.deepEqual(reopened.limits(events.current().id), { maxOpen: 3, cooldownSeconds: 60 })
   } finally {
     db?.close()
     rmSync(dir, { recursive: true, force: true })

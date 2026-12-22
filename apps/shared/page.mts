@@ -4,6 +4,9 @@ export function escapeHtml(value: string) {
 }
 
 export function page(title: string, content: string, script?: "/liste.js" | "/annahme.js") {
+  const connection = script ? `<div id="connection" role="status" hidden>
+    <p class="pause">Live-Verbindung unterbrochen. Die Anzeige kann veraltet sein. Wir verbinden dich erneut.</p>
+    <button id="reconnect" type="button" class="quiet">Jetzt neu verbinden</button></div>` : "";
   return `<!doctype html><html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} · DJ-Wunschportal</title>
 <style>
@@ -36,6 +39,6 @@ nav{margin:1rem 0 -1rem;text-align:right}
   :root{color-scheme:light}body,section,.poster a{color:#111;background:white}
   header,.screen{display:none}section{border:0}.poster svg{width:90mm}.poster p{color:#111}
 }
-</style></head><body><main><header><i aria-hidden="true"></i>DJ-Wunschportal</header>${content}</main>
+</style></head><body><main><header><i aria-hidden="true"></i>DJ-Wunschportal</header>${connection}${content}</main>
 ${script ? '<script src="' + script + '" defer></script>' : ''}</body></html>`;
 }

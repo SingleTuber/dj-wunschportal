@@ -1,3 +1,4 @@
+import { connectionScript } from "../../shared/live.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Restriction } from "../../shared/limits.mjs";
@@ -56,7 +57,7 @@ export function limitNotice({ restriction, paused }: Intake) {
     ${restriction ? '<noscript><a href="/wunsch">Erneut prüfen</a></noscript>' : ""}`;
 }
 
-export const submissionScript = `
+export const submissionScript = `${connectionScript}
 const messages = ${JSON.stringify(messages)};
 const form = document.querySelector("form");
 const mine = document.querySelector("#mine");
@@ -87,9 +88,8 @@ function updateForm(paused, restriction) {
   refresh();
 }
 if (form && Number(limit.dataset.wait)) updateForm(!notice.hidden, { waitSeconds: Number(limit.dataset.wait) });
-const events = new EventSource("/wunsch/aktuell");
 let previous;
-events.onmessage = event => {
+follow("/wunsch/aktuell", (event, events) => {
   const { eventId, paused, restriction, wishes = [] } = JSON.parse(event.data);
   if (eventId !== currentId) {
     events.close();
@@ -119,4 +119,4 @@ events.onmessage = event => {
   });
   mine.querySelector("ul").replaceChildren(...items);
   mine.hidden = !items.length;
-};`;
+});`;

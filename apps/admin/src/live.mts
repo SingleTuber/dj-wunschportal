@@ -1,4 +1,6 @@
-export const liveScript = `
+import { connectionScript } from "../../shared/live.mjs";
+
+export const liveScript = `${connectionScript}
 const target = document.querySelector("#wishes");
 const warning = document.querySelector("#list-warning");
 let revision = 0;
@@ -36,5 +38,4 @@ async function refreshList() {
   }
 }
 
-const events = new EventSource("/ereignisse");
-events.onmessage = refreshList;`;
+follow("/ereignisse", refreshList);`;

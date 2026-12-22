@@ -11,9 +11,10 @@ export const bounds = {
 
 export type Restriction = { full: true } | { waitSeconds: number };
 
-export function parseLimits(form: URLSearchParams): Limits | null {
+export function parseLimits(form: URLSearchParams, source: "input" | "expected" = "input"): Limits | null {
   function parse(key: keyof Limits) {
-    const values = form.getAll(key);
+    const expectedKey = key === "maxOpen" ? "expectedMaxOpen" : "expectedCooldownSeconds";
+    const values = form.getAll(source === "expected" ? expectedKey : key);
     if (values.length !== 1 || !/^[0-9]{1,4}$/.test(values[0])) return null;
     const value = Number(values[0]);
     const { min, max } = bounds[key];

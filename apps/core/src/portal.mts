@@ -79,6 +79,12 @@ export function openPortal() {
         }
         const id = form.get("eventId")!;
         const saved = events.withActive(id, () => {
+          const expected = parseLimits(form, "expected");
+          if (!expected) throw new HttpError(400, "Öffne die Wunschlimits erneut und prüfe die Eingaben.");
+          const current = store.limits(id);
+          if (current.maxOpen !== expected.maxOpen || current.cooldownSeconds !== expected.cooldownSeconds) {
+            throw new HttpError(409, "Die Wunschlimits wurden inzwischen geändert.");
+          }
           store.setLimits(id, limits);
           return true;
         });

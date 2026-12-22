@@ -1,5 +1,5 @@
 import { liveScript } from "./live.mjs";
-import { bounds, type Limits } from "../../shared/limits.mjs";
+import { bounds, parseLimits, type Limits } from "../../shared/limits.mjs";
 import { guestCode, guestCodePage } from "./guest-code.mjs";
 import { startHealthServer } from "../../shared/health-server.mjs";
 import { callCore, relayEvents } from "../../shared/core-client.mjs";
@@ -52,19 +52,25 @@ function panel(list: DjList | null) {
     <a class="end-link" href="/veranstaltung/${id}/beenden">Veranstaltung beenden</a>`;
 }
 
-function limitSettings({ event, limits }: DjList) {
+function limitSettings({ event, limits }: DjList, proposal?: Limits) {
+  const values = proposal ?? limits;
   return page("Wunschlimits", `<section><h1>Wunschlimits</h1>
     <strong>${escapeHtml(event.name)}</strong>
     <p>Änderungen gelten sofort für diese Veranstaltung. Bereits eingegangene Wünsche bleiben erhalten.</p>
+    ${proposal ? `<p class="pause" role="alert">Die Wunschlimits wurden inzwischen geändert. Deine Änderung wurde nicht gespeichert.
+      Aktuell gelten maximal ${limits.maxOpen} offene Wünsche, ${limits.cooldownSeconds} s Mindestabstand.
+      Prüfe die vorgeschlagenen Werte vor dem Speichern.</p>` : ""}
     <form method="post" action="/limits">
       ${eventField(event.id)}
+      <input type="hidden" name="expectedMaxOpen" value="${limits.maxOpen}">
+      <input type="hidden" name="expectedCooldownSeconds" value="${limits.cooldownSeconds}">
       <label for="maxOpen">Offene Wünsche pro Gast</label>
-      <input id="maxOpen" name="maxOpen" type="number" required min="${bounds.maxOpen.min}" max="${bounds.maxOpen.max}" value="${limits.maxOpen}">
+      <input id="maxOpen" name="maxOpen" type="number" required min="${bounds.maxOpen.min}" max="${bounds.maxOpen.max}" value="${values.maxOpen}">
       <p>Eingegangene und vorgemerkte Wünsche zählen als offen.</p>
       <label for="cooldownSeconds">Mindestabstand in Sekunden</label>
-      <input id="cooldownSeconds" name="cooldownSeconds" type="number" required min="${bounds.cooldownSeconds.min}" max="${bounds.cooldownSeconds.max}" value="${limits.cooldownSeconds}">
+      <input id="cooldownSeconds" name="cooldownSeconds" type="number" required min="${bounds.cooldownSeconds.min}" max="${bounds.cooldownSeconds.max}" value="${values.cooldownSeconds}">
       <p>Ab dem letzten gesendeten Wunsch. Mit 0 entfällt der Mindestabstand.</p>
-      <div class="row"><a href="/">Abbrechen</a><button>Speichern</button></div>
+      <div class="row"><a href="/">Abbrechen</a><button>${proposal ? "Werte bestätigen und speichern" : "Speichern"}</button></div>
     </form></section>`);
 }
 
@@ -124,11 +130,29 @@ startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res
     const actions = new Map([["vormerken", "reserved"], ["gespielt", "played"], ["ablehnen", "rejected"]]);
     const path = mark ? "/requests/" + mark[1] + "/" + actions.get(mark[2]) : routes.get(req.url ?? "");
     if (path) {
+      const form = await readForm(req);
       try {
-        await callCore(path, "POST", await readForm(req));
+        await callCore(path, "POST", form);
         return redirect(res, "/");
       } catch (error) {
         if (!(error instanceof HttpError)) throw error;
+        if (error.status === 409 && path === "/submissions/limits") {
+          const list = await loadList();
+          if (!list || list.event.id !== form.get("eventId")) {
+            throw new HttpError(412, "Diese Veranstaltung ist nicht mehr aktiv.");
+          }
+          const before = parseLimits(form, "expected");
+          const input = parseLimits(form);
+          if (before && input) {
+            // Keep newer values for all fields this tab did not edit.
+            const proposal = {
+              maxOpen: input.maxOpen === before.maxOpen ? list.limits.maxOpen : input.maxOpen,
+              cooldownSeconds: input.cooldownSeconds === before.cooldownSeconds
+                ? list.limits.cooldownSeconds : input.cooldownSeconds
+            };
+            return reply(res, 409, limitSettings(list, proposal), "text/html");
+          }
+        }
         return reply(res, error.status, page("DJ-Liste", `<section>
           <p role="alert">${escapeHtml(error.message)}</p><a href="/">Zur DJ-Ansicht</a></section>`), "text/html");
       }

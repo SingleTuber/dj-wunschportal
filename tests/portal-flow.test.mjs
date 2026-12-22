@@ -409,7 +409,7 @@ test("Zwei Gäste erhalten live nur ihre eigenen Wünsche mit genau vier möglic
   const a = await newGuest(portal);
   const b = await newGuest(portal);
   assert.notEqual(a.cookie, b.cookie);
-  assert.equal((await post(admin + "/limits", { maxOpen: 3, cooldownSeconds: 0 })).status, 303);
+  assert.equal((await post(admin + "/limits", { ...initialLimits, maxOpen: 3, cooldownSeconds: 0 })).status, 303);
   const nextA = await watchIntake(t, guest, a.cookie);
   const nextB = await watchIntake(t, guest, b.cookie);
   const empty = { eventId, paused: false, wishes: [] };
@@ -511,10 +511,12 @@ test("Mindestabstand gilt nur für den eigenen Gast, Entwurf bleibt bei 429 erha
   assert.doesNotMatch(dj, /Ohne Cookie|A &amp; B/);
 });
 
+const initialLimits = { expectedMaxOpen: 3, expectedCooldownSeconds: 60 };
+
 test("Nur der DJ darf gültige Wunschlimits für die aktive Veranstaltung ändern", { timeout: 20000 }, async t => {
   const { guest, admin, eventId, post } = await activePortal(t);
   const url = admin + "/limits";
-  const values = { maxOpen: 4, cooldownSeconds: 30 };
+  const values = { ...initialLimits, maxOpen: 4, cooldownSeconds: 30 };
   assert.equal((await fetch(guest + "/limits")).status, 404);
   assert.equal((await post(guest + "/limits", values)).status, 404);
   assert.equal((await post(url, values, guest)).status, 403);
@@ -540,18 +542,18 @@ test("Parallele Tabs, live geänderte Limits und Freigabe bei Ablehnung", { time
   const portal = await activePortal(t);
   const { admin, guest, post } = portal;
   const a = await newGuest(portal);
-  const settings = maxOpen => post(admin + "/limits", { maxOpen, cooldownSeconds: 0 });
+  const settings = (maxOpen, expected) => post(admin + "/limits", { ...expected, maxOpen, cooldownSeconds: 0 });
   assert.equal((await a.submit("Erster")).status, 303);
   const next = await watchIntake(t, guest, a.cookie);
   assert.ok((await next()).restriction.waitSeconds > 0);
-  assert.equal((await settings(2)).status, 303);
+  assert.equal((await settings(2, initialLimits)).status, 303);
   assert.equal((await next()).restriction, undefined);
   const pair = await Promise.all([a.submit("Zweiter"), a.submit("Dritter")]);
   assert.deepEqual(pair.map(r => r.status).sort(), [303, 429]);
   const full = await next();
   assert.deepEqual(full.restriction, { full: true });
   assert.equal(full.wishes.length, 2);
-  assert.equal((await settings(1)).status, 303);
+  assert.equal((await settings(1, { expectedMaxOpen: 2, expectedCooldownSeconds: 0 })).status, 303);
   assert.equal((await next()).wishes.length, 2);
   assert.match(await a.view(), /Limit für offene Wünsche erreicht/);
   assert.equal((await post(admin + "/wuensche/1/ablehnen")).status, 303);
@@ -559,4 +561,48 @@ test("Parallele Tabs, live geänderte Limits und Freigabe bei Ablehnung", { time
   assert.equal((await post(admin + "/wuensche/2/gespielt")).status, 303);
   assert.equal((await next()).restriction, undefined);
   assert.equal((await a.submit("Wieder frei")).status, 303);
+});
+
+function limitForm(html) {
+  const values = Object.fromEntries([...html.matchAll(/<input [^>]*name="(\w+)"[^>]*value="([^"]*)"/g)]
+    .map(([, key, value]) => [key, value]));
+  assert.ok(values.eventId);
+  return values;
+}
+
+test("Zwei DJ-Tabs benötigen nach konkurrierender Änderung eine bewusste Bestätigung", async t => {
+  const { admin } = await activePortal(t);
+  const url = admin + "/limits";
+  const read = async () => limitForm(await (await fetch(url)).text());
+  const a = await read();
+  const b = await read();
+  assert.equal((await postForm(url, { ...a, maxOpen: 6 })).status, 303);
+  const conflict = await postForm(url, { ...b, cooldownSeconds: 10 });
+  assert.equal(conflict.status, 409);
+  const html = await conflict.text();
+  assert.match(html, /role="alert"/);
+  assert.match(html, /6 offene Wünsche, 60 s/);
+  const proposed = limitForm(html);
+  assert.deepEqual(proposed, { ...b, expectedMaxOpen: "6", maxOpen: "6", cooldownSeconds: "10" });
+  assert.deepEqual(await read(), { ...proposed, cooldownSeconds: "60" });
+  assert.equal((await postForm(url, proposed)).status, 303);
+  assert.deepEqual(await read(), { ...proposed, expectedCooldownSeconds: "10" });
+  assert.equal((await postForm(url, proposed)).status, 409);
+});
+
+test("Nur ein gleichzeitiger Speicherversuch gewinnt und der Vergleich ist zwingend", async t => {
+  const { admin, eventId, post } = await activePortal(t);
+  const url = admin + "/limits";
+  const change = { maxOpen: 5, cooldownSeconds: 60 };
+  assert.equal((await post(url, change)).status, 400);
+  assert.equal((await post(url, { ...change, expectedMaxOpen: 3 })).status, 400);
+  assert.equal((await post(url, { ...change, ...initialLimits, expectedCooldownSeconds: -1 })).status, 400);
+  const duplicate = new URLSearchParams({ eventId, ...change, ...initialLimits });
+  duplicate.append("expectedMaxOpen", "3");
+  assert.equal((await postForm(url, duplicate)).status, 400);
+  const results = await Promise.all([5, 6].map(maxOpen => post(url, { ...initialLimits, ...change, maxOpen })));
+  assert.deepEqual(results.map(r => r.status).sort(), [303, 409]);
+  const saved = limitForm(await (await fetch(url)).text());
+  assert.equal(saved.maxOpen, results[0].status === 303 ? "5" : "6");
+  assert.equal(saved.cooldownSeconds, "60");
 });

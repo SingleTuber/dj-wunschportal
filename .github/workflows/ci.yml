@@ -1,0 +1,59 @@
+# Private preparation draft. Install as .github/workflows/ci.yml only
+# after publication approval and security review.
+name: MWP artifact-free CI
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js without caching
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+          check-latest: false
+      - name: Verify and prepare exact toolchain
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.versions.node')" = '24.21.0'
+          if [[ "$(npm --version)" != '11.19.0' ]]; then
+            npm install --global npm@11.19.0 --ignore-scripts --no-audit --no-fund
+          fi
+          test "$(npm --version)" = '11.19.0'
+          echo "COMMIT_SHA=$(git rev-parse HEAD)"
+          echo "NODE=$(node --version)"
+          echo "NPM=$(npm --version)"
+          node -e "console.log('LOCKFILE_SHA256='+require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('package-lock.json')).digest('hex'))"
+      - name: Install locked dependencies
+        run: npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+      - name: Build and run existing regression suite
+        run: npm test
+      - name: Verify no tracked changes
+        run: git diff --exit-code
+      - name: Check dependency advisories
+        run: npm audit --audit-level=high
+      - name: Record summary
+        run: |
+          printf '### Regression tests passed\n- OS: %s\n- Commit: %s\n- No artifact/cache upload configured\n' "$RUNNER_OS" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"

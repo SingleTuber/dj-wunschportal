@@ -9,9 +9,19 @@ COPY apps ./apps
 RUN npm run build
 FROM build AS admin-deps
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-FROM docker.io/library/node:24.21.0-trixie-slim@sha256:c83040f7e24bacea68e58a0b96a484ba430bf24abb2973eab7ba4701144b7b63 AS runtime
+# Official Debian slim linux/amd64, registry-verified 2026-12-18 manifest.
+# It already includes the fixed Debian package versions identified by CI #2.
+# Copy only the exact Node binary, not the Node image's bundled npm/yarn/corepack/etc.
+# The intact Debian package inventory remains available for an honest image scan.
+FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
+COPY --from=build /usr/local/bin/node /usr/local/bin/node
+# Fail the build if required dynamic libraries / SQLite are unavailable, or build tools leak.
+RUN test "$(node --version)" = "v24.21.0" \
+    && node --input-type=module -e 'import {DatabaseSync} from "node:sqlite"; const db = new DatabaseSync(":memory:"); if(db.prepare("SELECT 1 AS ok").get().ok !== 1) process.exit(1); db.close()' \
+    && ! command -v npm && ! command -v npx && ! command -v yarn && ! command -v corepack \
+    && test ! -e /usr/local/lib/node_modules
 COPY --from=build /app/dist/shared ./dist/shared
 COPY scripts/healthcheck.mjs ./scripts/healthcheck.mjs
 FROM runtime AS core

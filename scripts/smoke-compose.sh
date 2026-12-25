@@ -85,6 +85,38 @@ for net in guest dj; do
   docker network inspect "${project}_$net" | node -e 'const x=JSON.parse(require("fs").readFileSync(0))[0];if(!x.Internal||!x.EnableIPv6||Object.keys(x.Containers).length!==1)process.exit(1)'
 done
 echo "MWP_CONTAINER_INSPECT=PASS"
+# Check the actual running image's version, build-tool absence and Debian security updates.
+# Use the container's own package metadata (not the host); never remove scan metadata.
+for svc in core gateway admin; do
+  "${compose[@]}" exec -T "$svc" node --input-type=module - "$svc" <<'JS'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {spawnSync} from "node:child_process";
+import {DatabaseSync} from "node:sqlite";
+const service=process.argv[2];
+assert.equal(process.version,"v24.21.0");
+for(const path of ["/usr/local/lib/node_modules","/usr/local/bin/npm","/usr/local/bin/npx","/usr/local/bin/yarn","/usr/local/bin/corepack","/opt/yarn","/usr/local/include/node"]){
+ assert(!fs.existsSync(path),"unexpected build-tool path: "+path);
+}
+for(const command of ["npm","npx","yarn","corepack","tsc","curl","wget","ssh","git"]){
+ const result=spawnSync(command,["--version"],{encoding:"utf8",timeout:2000});
+ assert.equal(result.error?.code,"ENOENT","unexpected runtime command: "+command);
+}
+const versions={"apt":"3.0.4","libapt-pkg7.0":"3.0.4","libc-bin":"2.41-12+deb13u6","libc6":"2.41-12+deb13u6","libssl3t64":"3.5.10-1~deb13u1","openssl-provider-legacy":"3.5.10-1~deb13u1","libzstd1":"1.5.7+dfsg-1+deb13u1","login.defs":"1:4.17.5-0+deb13u1","passwd":"1:4.17.5-0+deb13u1","zlib1g":"1:1.3.dfsg+really1.3.1-1+deb13u1"};
+for(const [pkg,min] of Object.entries(versions)){
+ const result=spawnSync("/usr/bin/dpkg-query",["-W","-f=${Version}",pkg],{encoding:"utf8"});
+ assert.equal(result.status,0,"missing package inventory: "+pkg);
+ assert.equal(spawnSync("/usr/bin/dpkg",["--compare-versions",result.stdout,"ge",min]).status,0,"below known security fix: "+pkg);
+}
+assert.equal(fs.existsSync("/app/node_modules"),service==="admin");
+const db=new DatabaseSync(":memory:"); assert.equal(db.prepare("SELECT 1 AS value").get().value,1);db.close();
+if(service==="core"){
+ const r=spawnSync("/usr/bin/flock",["--version"],{encoding:"utf8"}); assert.equal(r.status,0);
+}
+console.log("MWP_RUNTIME_MINIMAL_"+service+"=PASS");
+JS
+done
+
 for svc in gateway admin; do
   "${compose[@]}" exec -T "$svc" node --input-type=module - "$svc" <<'JS'
 import assert from "node:assert/strict";

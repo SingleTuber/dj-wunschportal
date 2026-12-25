@@ -21,12 +21,41 @@ function initialize(db: DatabaseSync) {
   }
 }
 
-export function openPortal() {
-  const path = process.env.MWP_DB_PATH || join(homedir(), ".dj-wunschportal", "portal.sqlite");
-  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+export function openPortal(productionPath?: string) {
+  const path = productionPath ?? (process.env.MWP_DB_PATH || join(homedir(), ".dj-wunschportal", "portal.sqlite"));
+  if (!productionPath && path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path);
   db.exec("PRAGMA busy_timeout = 3000");
   const { store, events } = initialize(db);
+  if (productionPath) {
+    try { db.exec("BEGIN IMMEDIATE"); db.exec("ROLLBACK"); }
+    catch (error) { db.close(); throw error; }
+  }
+  let ending = false, closed = false, databaseFailure = false;
+  function recordDatabaseError(error: unknown) {
+    if (error instanceof HttpError || !error || typeof error !== "object") return;
+    const sqlite = error as { code?: string; errcode?: number };
+    // SQLite extended result codes carry the primary result in the low byte.
+    if (typeof sqlite.errcode === "number") {
+      const primary = sqlite.errcode & 255;
+      if (primary !== 5 && primary !== 6 && [8, 10, 11, 13, 14, 15, 26].includes(primary)) databaseFailure = true;
+    } else if (sqlite.code?.startsWith("ERR_SQLITE")) {
+      databaseFailure = true;
+    }
+  }
+  function isOperational() { return !ending && !closed && !databaseFailure; }
+  function isReady() {
+    if (!isOperational()) return false;
+    try {
+      // Read the actual schema and prepare statements that reflect every active-event table.
+      db.prepare("SELECT slot, id, name FROM active_event LIMIT 1").get();
+      db.prepare("SELECT id, event_id, title, artist, status FROM music_requests LIMIT 1").get();
+      db.prepare("SELECT request_id FROM played_music_requests LIMIT 1").get();
+      db.prepare("SELECT event_id FROM paused_submissions LIMIT 1").get();
+      db.prepare("SELECT event_id FROM submission_limits LIMIT 1").get();
+      return true;
+    } catch (error) { recordDatabaseError(error); return false; }
+  }
   const listeners = new Set<ServerResponse>();
   const guestListeners = new Map<ServerResponse, string | undefined>();
 
@@ -50,12 +79,22 @@ export function openPortal() {
     return new HttpError(412, "Diese Veranstaltung ist nicht mehr aktiv.");
   }
 
+  function stopStreams() {
+    ending = true;
+    for (const listener of listeners) listener.end();
+    listeners.clear();
+    for (const listener of guestListeners.keys()) listener.end();
+    guestListeners.clear();
+  }
   return {
+    isReady,
+    isOperational,
+    recordDatabaseError,
+    stopStreams,
     close() {
-      for (const listener of listeners) listener.end();
-      listeners.clear();
-      for (const listener of guestListeners.keys()) listener.end();
-      guestListeners.clear();
+      if (closed) return;
+      stopStreams();
+      closed = true;
       db.close();
     },
     async route(req: IncomingMessage, res: ServerResponse) {
@@ -137,6 +176,7 @@ export function openPortal() {
         return reply(res, 200, JSON.stringify(list), "application/json");
       }
       if (req.method === "GET" && (req.url === "/events" || req.url === "/submissions/events")) {
+        if (ending) throw new HttpError(503, "Der Core wird beendet.");
         const guest = req.url === "/submissions/events";
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
         res.write("data: " + (guest ? submissionState(guestHash) : "ready") + "\n\n");

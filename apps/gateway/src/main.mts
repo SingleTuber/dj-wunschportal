@@ -1,8 +1,12 @@
 import { startHealthServer } from "../../shared/health-server.mjs";
-import { callCore, relayEvents } from "../../shared/core-client.mjs";
+import { createCoreClient } from "../../shared/core-client.mjs";
+import { loadWebConfig } from "../../shared/runtime-config.mjs";
 import { escapeHtml, page } from "../../shared/page.mjs";
-import { checkLocalRequest, HttpError, readForm, redirect, reply, songFields } from "../../shared/portal-http.mjs";
+import { HttpError, readForm, redirect, reply, songFields } from "../../shared/portal-http.mjs";
 import { forEvent, limitNotice, personal, readGuest, setGuest, submissionScript, type Intake } from "./personal.mjs";
+
+const config = loadWebConfig("gateway");
+const { callCore, relayEvents, ready } = createCoreClient(config);
 
 function guest(state: Intake, form = new URLSearchParams(), error = "", newGuest = false) {
   const { eventId, paused } = state;
@@ -25,8 +29,7 @@ function guest(state: Intake, form = new URLSearchParams(), error = "", newGuest
     <button class="submit"${paused || state.restriction ? " disabled" : ""}>Wunsch senden</button></form></section>${personal(state, false, newGuest)}`, "/annahme.js");
 }
 
-startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req, res) => {
-  checkLocalRequest(req);
+await startHealthServer(config, async (req, res) => {
   if (req.method === "GET" && (req.url === "/" || req.url === "/tisch/1")) {
     return redirect(res, "/wunsch");
   }
@@ -87,4 +90,4 @@ startHealthServer("gateway", process.env.MWP_GATEWAY_PORT ?? "3100", async (req,
     return redirect(res, "/wunsch/bestaetigt");
   }
   reply(res, 404, "Nicht gefunden.");
-});
+}, ready);

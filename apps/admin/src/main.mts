@@ -2,9 +2,13 @@ import { liveScript } from "./live.mjs";
 import { bounds, parseLimits, type Limits } from "../../shared/limits.mjs";
 import { guestCode, guestCodePage } from "./guest-code.mjs";
 import { startHealthServer } from "../../shared/health-server.mjs";
-import { callCore, relayEvents } from "../../shared/core-client.mjs";
+import { createCoreClient } from "../../shared/core-client.mjs";
+import { loadWebConfig } from "../../shared/runtime-config.mjs";
 import { escapeHtml, page } from "../../shared/page.mjs";
-import { checkLocalRequest, HttpError, readForm, redirect, reply } from "../../shared/portal-http.mjs";
+import { HttpError, readForm, redirect, reply } from "../../shared/portal-http.mjs";
+
+const config = loadWebConfig("admin");
+const { callCore, relayEvents, ready } = createCoreClient(config);
 
 interface Song { id: number; title: string; artist: string; status: string }
 interface DjList { event: { id: string; name: string }; paused: boolean; limits: Limits; open: Song[]; played: Song[]; rejected: Song[] }
@@ -91,8 +95,7 @@ async function loadList(): Promise<DjList | null> {
   return JSON.parse(await callCore("/requests"));
 }
 
-startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res) => {
-  checkLocalRequest(req);
+await startHealthServer(config, async (req, res) => {
   if (req.method === "GET" && req.url === "/limits") {
     const list = await loadList();
     if (!list) return redirect(res, "/");
@@ -159,4 +162,4 @@ startHealthServer("admin", process.env.MWP_ADMIN_PORT ?? "3101", async (req, res
     }
   }
   reply(res, 404, "Nicht gefunden.");
-});
+}, ready);

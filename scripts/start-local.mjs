@@ -3,6 +3,10 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
+if (process.env.MWP_MODE !== undefined && process.env.MWP_MODE !== "local") {
+  console.error("start:local erlaubt ausschließlich MWP_MODE=local.");
+  process.exit(1);
+}
 const root = fileURLToPath(new URL("../", import.meta.url));
 const children = new Set();
 let stopping = false;

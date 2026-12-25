@@ -171,11 +171,18 @@ Transportlimits. 429 mit Retry-After, kein automatisches Wiederholen eines POST.
 
 Die synthetische In-Process-Prüfung mit SQLite testet 200 Gastprofile an einer
 gemeinsamen IP, gestaffelte GET-/SSE-/POST-Wellen, 190 angenommene und 10
-Duplikat-Wünsche, DJ-Aktion, 300 Streams, Ablehnung und Erholung. Ein lokaler
-TCP-Test prüft einen nicht lesenden Client. Native Compose-Smoke prüft zusätzlich
+Duplikat-Wünsche, DJ-Aktion, 300 Streams, Ablehnung und Erholung. Dieselbe
+Prüfung läuft dateibasiert und mit SQLite im Speicher. Die synthetische
+p95-Grenze von unter 1.000 ms gilt für beide Varianten unter Linux und für
+die Speichervariante unter Windows; die Windows-Dateivariante prüft weiterhin
+alle fachlichen Assertions und protokolliert die hostabhängige Plattenlatenz.
+Die native dateibasierte Compose-/IPC-Prüfung behält ihre zwingende
+p95-Grenze von unter 1.000 ms. Ein lokaler TCP-Test prüft einen nicht lesenden
+Client. Native Compose-Smoke prüft zusätzlich
 mit realem IPC und separatem testinternem Gateway-Listener 400 Core-Guest-Streams
-und authentifizierte DJ-Aktionen unter Last. Diese native Prüfung ist vorbereitet,
-noch nicht ausgeführt; keine Kapazitätsgarantie für den Zielhost oder sechs
+und authentifizierte DJ-Aktionen unter Last. Diese native Prüfung ist Bestandteil
+der CI und muss für den jeweiligen Stand erfolgreich sein; keine Kapazitätsgarantie
+für den Zielhost oder sechs
 Stunden. Kein Schutzversprechen gegen volumetrische DDoS, gemeinsam genutzte
 CPU/SQLite oder unbegrenzt große angesammelte Eventbestände. Der feste
 Produktions-503-Gate und das harte Scanner-Gate bleiben unverändert.

@@ -10,13 +10,63 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createMusicRequestStore } from "../dist/core/src/music-requests.mjs";
 
+// Node runs t.after hooks in registration order. A Windows child.kill() may
+// terminate the Core immediately, so never stop a service while its test SSE
+// readers are still open. Keep one cleanup per test/subtest, not one per resource.
+const fixtures = new WeakMap();
+
+async function closeFixture({ readers, services }) {
+  const errors = [];
+  for (const stage of [readers.slice().reverse(), services.slice().reverse()]) {
+    for (const close of stage) {
+      try { await close(); } catch (error) { errors.push(error); }
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "Portal test fixture cleanup failed");
+}
+
+function fixture(t) {
+  let resources = fixtures.get(t);
+  if (!resources) {
+    resources = { readers: [], services: [] };
+    fixtures.set(t, resources);
+    t.after(() => closeFixture(resources));
+  }
+  return resources;
+}
+
+function trackReader(t, reader) {
+  let cancelling;
+  const cancel = () => cancelling ??= reader.cancel();
+  fixture(t).readers.push(cancel);
+  return cancel;
+}
+
+test("Portal fixture cancels SSE readers before stopping dependent services", async () => {
+  const actions = [];
+  const resource = name => async () => { actions.push(name); };
+  await closeFixture({
+    readers: [resource("guest SSE"), resource("DJ SSE")],
+    services: [resource("core"), resource("gateway"), resource("admin")]
+  });
+  assert.deepEqual(actions, ["DJ SSE", "guest SSE", "admin", "gateway", "core"]);
+  // An unexpected stream error must still fail cleanup, and must not strand services.
+  actions.length = 0;
+  const failure = new Error("unexpected SSE failure");
+  await assert.rejects(closeFixture({
+    readers: [async () => { actions.push("reader failed"); throw failure; }],
+    services: [resource("core"), resource("gateway")]
+  }), error => error instanceof AggregateError && error.errors.length === 1 && error.errors[0] === failure);
+  assert.deepEqual(actions, ["reader failed", "gateway", "core"]);
+});
+
 async function start(t, service, env) {
   const child = spawn(process.execPath, ["dist/" + service + "/src/main.mjs"], {
     env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "inherit"]
   });
   const lines = createInterface({ input: child.stdout });
   const closed = once(child, "close");
-  t.after(async () => { lines.close(); child.kill(); await closed; });
+  fixture(t).services.push(async () => { lines.close(); child.kill(); await closed; });
   const [line] = await Promise.race([once(lines, "line", { signal: AbortSignal.timeout(10000) }),
     closed.then(() => { throw new Error(service + " vorzeitig beendet"); })]);
   return JSON.parse(line);
@@ -56,18 +106,22 @@ async function watchIntake(t, guest, cookie) {
     headers: cookie ? { cookie } : {}, signal: AbortSignal.timeout(12000)
   });
   const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
-  t.after(() => reader.cancel());
+  trackReader(t, reader);
   let pending = "";
   async function nextState() {
-    while (!pending.includes("\n\n")) {
-      const { value, done } = await reader.read();
-      assert.equal(done, false);
-      pending += value;
+    for (;;) {
+      while (!pending.includes("\n\n")) {
+        const { value, done } = await reader.read();
+        assert.equal(done, false);
+        pending += value;
+      }
+      const end = pending.indexOf("\n\n");
+      const frame = pending.slice(0, end);
+      pending = pending.slice(end + 2);
+      if (frame.startsWith(":")) continue; // SSE heartbeat, not application state.
+      assert.ok(frame.startsWith("data: "), "SSE data frame expected");
+      return JSON.parse(frame.slice(6));
     }
-    const end = pending.indexOf("\n\n");
-    const frame = pending.slice(0, end);
-    pending = pending.slice(end + 2);
-    return JSON.parse(frame.slice(6));
   }
   return nextState;
 }
@@ -93,6 +147,7 @@ test("Gastlink, Bestätigung und DJ-Aktion über drei Prozesse", { timeout: 2000
   const stream = await fetch(admin + "/ereignisse", { signal: AbortSignal.timeout(6000) });
   assert.equal(stream.headers.get("content-type"), "text/event-stream");
   const reader = stream.body.getReader();
+  const cancelReader = trackReader(t, reader);
   async function nextEvent() {
     let frame = "";
     while (!frame.includes("\n\n")) {
@@ -106,7 +161,7 @@ test("Gastlink, Bestätigung und DJ-Aktion über drei Prozesse", { timeout: 2000
   const created = await post(guest + "/wunsch", { title: "Licht & Ton", artist: "<Testband>" });
   assert.equal(created.status, 303);
   assert.match(await nextEvent(), /data: changed/);
-  await reader.cancel();
+  await cancelReader();
   const cookie = created.headers.get("set-cookie").split(";")[0];
   const receipt = await fetch(guest + created.headers.get("location"), { headers: { cookie } });
   assert.match(await receipt.text(), /Eingegangen.*Dein Musikwunsch ist beim DJ angekommen/);

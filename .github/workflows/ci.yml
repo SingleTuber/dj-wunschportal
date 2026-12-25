@@ -30,17 +30,17 @@ jobs:
       - name: Setup Node.js without caching
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '24.21.0'
+          node-version: '24.24.0'
           package-manager-cache: false
           check-latest: false
       - name: Verify and prepare exact toolchain
         run: |
           set -euo pipefail
-          test "$(node -p 'process.versions.node')" = '24.21.0'
-          if [[ "$(npm --version)" != '11.19.0' ]]; then
-            npm install --global npm@11.19.0 --ignore-scripts --no-audit --no-fund
+          test "$(node -p 'process.versions.node')" = '24.24.0'
+          if [[ "$(npm --version)" != '11.21.3' ]]; then
+            npm install --global npm@11.21.3 --ignore-scripts --no-audit --no-fund
           fi
-          test "$(npm --version)" = '11.19.0'
+          test "$(npm --version)" = '11.21.3'
           echo "COMMIT_SHA=$(git rev-parse HEAD)"
           echo "NODE=$(node --version)"
           echo "NPM=$(npm --version)"
@@ -73,7 +73,7 @@ jobs:
       - name: Setup Node.js without caching
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '24.21.0'
+          node-version: '24.24.0'
           package-manager-cache: false
           check-latest: false
       - name: Verify native toolchain and Docker runner
@@ -83,11 +83,11 @@ jobs:
           test "$RUNNER_OS" = Linux
           test "$(uname -m)" = x86_64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(node -p 'process.versions.node')" = '24.21.0'
-          if [[ "$(npm --version)" != '11.19.0' ]]; then
-            npm install --global npm@11.19.0 --ignore-scripts --no-audit --no-fund
+          test "$(node -p 'process.versions.node')" = '24.24.0'
+          if [[ "$(npm --version)" != '11.21.3' ]]; then
+            npm install --global npm@11.21.3 --ignore-scripts --no-audit --no-fund
           fi
-          test "$(npm --version)" = '11.19.0'
+          test "$(npm --version)" = '11.21.3'
           test "$(docker context show)" = default
           test -z "$(docker ps -aq)"
           docker version --format '{{.Server.Version}}'

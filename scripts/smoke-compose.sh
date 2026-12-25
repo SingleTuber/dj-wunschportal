@@ -94,7 +94,9 @@ import fs from "node:fs";
 import {spawnSync} from "node:child_process";
 import {DatabaseSync} from "node:sqlite";
 const service=process.argv[2];
-assert.equal(process.version,"v24.21.0");
+assert.equal(process.version,"v24.24.0");
+assert.equal(process.versions.openssl,"3.5.10");
+console.log("MWP_NODE_RUNTIME_"+service+"="+JSON.stringify({node:process.version,openssl:process.versions.openssl,sqlite:process.versions.sqlite,undici:process.versions.undici,icu:process.versions.icu,modules:process.versions.modules}));
 for(const path of ["/usr/local/lib/node_modules","/usr/local/bin/npm","/usr/local/bin/npx","/usr/local/bin/yarn","/usr/local/bin/corepack","/opt/yarn","/usr/local/include/node"]){
  assert(!fs.existsSync(path),"unexpected build-tool path: "+path);
 }

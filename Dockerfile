@@ -1,9 +1,9 @@
 # Verified official linux/amd64 manifest, not the mutable tag or multiarch index.
 # Image build/scan and native Compose smoke tests are required before promotion.
-FROM docker.io/library/node:24.21.0-trixie-slim@sha256:c83040f7e24bacea68e58a0b96a484ba430bf24abb2973eab7ba4701144b7b63 AS build
+FROM docker.io/library/node:24.24.0-trixie-slim@sha256:b44e0a7ec392495ac86efbc9de372f1924e45c4921257ff8692af039930cd2bb AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
-RUN test "$(node --version)" = "v24.21.0" && test "$(npm --version)" = "11.19.0" \
+RUN test "$(node --version)" = "v24.24.0" && test "$(npm --version)" = "11.21.3" \
     && npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
 COPY apps ./apps
 RUN npm run build
@@ -18,7 +18,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 # Fail the build if required dynamic libraries / SQLite are unavailable, or build tools leak.
-RUN test "$(node --version)" = "v24.21.0" \
+RUN test "$(node --version)" = "v24.24.0" \
     && node --input-type=module -e 'import {DatabaseSync} from "node:sqlite"; const db = new DatabaseSync(":memory:"); if(db.prepare("SELECT 1 AS ok").get().ok !== 1) process.exit(1); db.close()' \
     && ! command -v npm && ! command -v npx && ! command -v yarn && ! command -v corepack \
     && test ! -e /usr/local/lib/node_modules

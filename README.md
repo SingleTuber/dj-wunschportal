@@ -6,7 +6,7 @@ Alle Gäste öffnen denselben Link `/wunsch` und senden Titel und Interpret. Der
 
 ## Unter Windows testen
 
-Im Repository mit Node.js `24.21.0`, npm `11.19.0` und dem lokalen TypeScript-Compiler `7.0.2` arbeiten. In einer eigenen PowerShell für den Test starten.
+Im Repository mit Node.js `24.24.0`, npm `11.21.3` und dem lokalen TypeScript-Compiler `7.0.2` arbeiten. In einer eigenen PowerShell für den Test starten.
 
 ```powershell
 npm.cmd ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
@@ -83,3 +83,8 @@ Docker-Daemon, Build und lokalem Docker-Kontext. Er verweigert ohne explizites C
 und root, verwendet nur synthetische Netze/Pfade und entfernt ausschließlich sein
 eigenes Compose-Projekt und Testverzeichnis. Niemals auf dem Produktivserver ausführen.
 Die vollständige Compose-/Proxy-, Netzwerk-, Image- und Windows-Abnahme bleibt offen.
+
+### Build- und Runtime-Toolchain (DEPLOY-01.02B)
+
+Der Build verwendet die fest gepinnte offizielle Node.js-24.24.0-LTS-/npm-11.21.3-Toolchain.
+Die Runtime basiert separat auf einem gepinnten Debian-13-slim-Manifest und übernimmt ausschließlich das Node-Binary, die kompilierten Dienste und die notwendige Admin-Abhängigkeit. npm, npx, Yarn und Corepack gehören nicht in die Dienstimages. Die Debian-Paketinventare bleiben für den Image-Scan erhalten. Die CI prüft die tatsächliche Container-Toolchain und die eingebetteten Abhängigkeitsversionen. Die Image-Sicherheitsprüfung bleibt strikt; eine funktionierende Compose-Integration ist keine Freigabe der Produktion.

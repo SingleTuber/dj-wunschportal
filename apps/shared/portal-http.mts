@@ -8,10 +8,17 @@ export class HttpError extends Error {
   }
 }
 
-export async function readForm(req: IncomingMessage): Promise<URLSearchParams> {
+export async function readForm(req: IncomingMessage, strict = false): Promise<URLSearchParams> {
   const type = req.headers["content-type"]?.split(";")[0]?.trim();
   if (type !== "application/x-www-form-urlencoded") {
     throw new HttpError(415, "Bitte verwende das Formular.");
+  }
+  if (strict) {
+    // Reject ambiguous Content-Type and encodings on protected authentication/mutation paths.
+    const types = req.rawHeaders.filter((_, i) => i % 2 === 0 && req.rawHeaders[i].toLowerCase() === "content-type");
+    if (types.length !== 1 || !/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
+      throw new HttpError(415, "Bitte verwende das Formular.");
+    }
   }
   const chunks: Buffer[] = [];
   let size = 0;
@@ -23,7 +30,17 @@ export async function readForm(req: IncomingMessage): Promise<URLSearchParams> {
     }
     chunks.push(chunk);
   }
-  return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+  const bytes = Buffer.concat(chunks);
+  if (!strict) return new URLSearchParams(bytes.toString("utf8"));
+  try {
+    const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    // URLSearchParams alone silently replaces invalid percent escapes/UTF-8; reject these
+    // before comparing exact credentials or forwarding any protected form field.
+    for (const field of raw.split("&")) decodeURIComponent(field.replaceAll("+", " "));
+    return new URLSearchParams(raw);
+  } catch {
+    throw new HttpError(400, "Ungültige Formulardaten.");
+  }
 }
 
 export function songFields(form: URLSearchParams) {

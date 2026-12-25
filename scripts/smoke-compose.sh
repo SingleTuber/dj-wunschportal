@@ -30,7 +30,7 @@ install -d -m 2750 -o 10001 -g 11001 "$root/guest"
 install -d -m 2750 -o 10001 -g 11002 "$root/admin"
 node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("base64url")+"\n")' > "$root/g-proof"
 node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("base64url")+"\n")' > "$root/a-proof"
-printf 'synthetic placeholder; no production credential\n' > "$root/credentials"
+node scripts/prepare-admin-auth-native.mjs "$root"
 chown root:10002 "$root/g-proof"; chown root:10003 "$root/a-proof" "$root/credentials"
 chmod 0440 "$root/g-proof" "$root/a-proof" "$root/credentials"
 cat > "$envfile" <<ENV
@@ -198,6 +198,9 @@ for(const [v4,v6,host,port,file,path] of [
 }
 JS
 echo "MWP_PROXY_PEER_PROOF_MATRIX=PASS"
+# Exercise the real credential loader and auth route with a non-published ephemeral loopback listener.
+# The password is random synthetic data; pass it via stdin, never argv/env/logs.
+"${compose[@]}" exec -T admin node --input-type=module -e "$(cat scripts/check-admin-auth-native.mjs)" < "$root/synthetic-password"
 # Test event is created through the admin-only scoped IPC endpoint, not the gated web handler.
 "${compose[@]}" exec -T admin node --input-type=module - <<'JS'
 import assert from "node:assert/strict"; import http from "node:http";

@@ -88,3 +88,33 @@ Die vollständige Compose-/Proxy-, Netzwerk-, Image- und Windows-Abnahme bleibt 
 
 Der Build verwendet die fest gepinnte offizielle Node.js-24.24.0-LTS-/npm-11.21.3-Toolchain.
 Die Runtime basiert separat auf einem gepinnten Debian-13-slim-Manifest und übernimmt ausschließlich das Node-Binary, die kompilierten Dienste und die notwendige Admin-Abhängigkeit. npm, npx, Yarn und Corepack gehören nicht in die Dienstimages. Die Debian-Paketinventare bleiben für den Image-Scan erhalten. Die CI prüft die tatsächliche Container-Toolchain und die eingebetteten Abhängigkeitsversionen. Die Image-Sicherheitsprüfung bleibt strikt; eine funktionierende Compose-Integration ist keine Freigabe der Produktion.
+
+### Vorbereiteter DJ-Zugang (DEPLOY-01.03B, weiterhin gesperrt)
+
+Im Produktionsmodus lädt Admin vor dem Listener-Start ausschließlich die gemountete
+Credential-Datei `/run/mwp-secrets/credentials`. Fehlende oder ungültige Daten führen
+zum Startabbruch; der Webhandler bleibt selbst bei gültiger Datei absichtlich bei
+HTTP 503. Lokale Loopback-Entwicklung bleibt ohne diese Datei möglich.
+
+Das hostseitige Offline-Werkzeug `scripts/provision-admin.mjs` ist **nicht** Teil eines
+Containerimages. Erst nach gesonderter Freigabe auf einem geprüften Linux-Host aus
+einem vertrauenswürdigen, root-verwalteten, fertig kompilierten Quellstand ausführen.
+Es erfordert root und ein interaktives Terminal; keine Passwortübergabe über Argumente,
+Umgebungsvariablen oder Pipes. Es akzeptiert folgende Aktionen:
+
+- `create <absoluter-dateipfad> <konto-id> <loginname>`: neue Datei, kein Überschreiben.
+- `add <absoluter-dateipfad> <konto-id> <loginname>`: zusätzliches DJ-Konto.
+- `rotate <absoluter-dateipfad> <konto-id>`: Passwort eines aktiven Kontos ändern.
+- `disable <absoluter-dateipfad> <konto-id>`: Konto sperren; mindestens ein aktives Konto bleibt.
+
+Private Elternkette ohne Symlinks oder Gruppen-/Fremdschreibrechte; direktes
+Dateiverzeichnis root:0700. Ausgabe root:10003, Modus 0440, kompakte JSON-V1-Datei
+mit Salt und scrypt-Hash (kein Klartext). Passwörter mindestens 15 Zeichen,
+höchstens 256 UTF-8-Bytes und verdeckt zweimal eingeben. Eine exklusive Lockdatei
+verhindert parallele Werkzeugaufrufe; nach ungewöhnlichem Abbruch nicht blind
+löschen oder wiederholen, zuerst Datei und eventuell noch laufende Prozesse prüfen.
+Die atomare Änderung eines bind-gemounteten Dateiinodes kann im laufenden Container
+unsichtbar bleiben. Die Wirkung setzt deshalb eine explizit freigegebene kontrollierte
+Neuerstellung von Admin (Recreate, nicht lediglich Restart) voraus; alle alten
+In-Memory-Sitzungen verfallen. Keine automatische Provisionierung, kein Recreate,
+kein Login auf dem Zielserver aus diesem Entwicklungsstand.

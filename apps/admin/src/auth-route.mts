@@ -68,7 +68,7 @@ export function createAdminAuthRoute(config: ProductionWebConfig, route: AdminRo
     }
     if (path === "/login" && req.method === "POST") {
       let form: URLSearchParams;
-      try { form = await readForm(req); }
+      try { form = await readForm(req, true); }
       catch (error) { challenges.consume(challengeCookie, new URLSearchParams()); throw error; }
       if (!challenges.consume(challengeCookie, form) || !exactFields(form, ["name", "password", "csrf"])) forbidden();
       const result = await login.verify(form.get("name")!, form.get("password")!, client);
@@ -107,7 +107,7 @@ export function createAdminAuthRoute(config: ProductionWebConfig, route: AdminRo
       if (!current) unauthorized();
       return route(req, res, { session: current });
     }
-    const form = await readForm(req);
+    const form = await readForm(req, true);
     const current = sessions.lookup(sessionCookie);
     if (!current) unauthorized();
     if (!validCsrf(current.csrf, form) || !exactFields(form, ["csrf", ...fields!])) forbidden();

@@ -26,11 +26,11 @@ class Response extends EventEmitter {
   end(body=""){this.body=body;this.writableEnded=true;this.emit("close");return this;}
   destroy(){this.destroyed=true;this.emit("close");return this;}
 }
-function request(method,path,{cookie,form,overrides={},peer=config.proxyPeers[0],raw=[]}={}){
+function request(method,path,{cookie,form,overrides={},peer=config.proxyPeers[0],raw=[],rawBody}={}){
   const headers = { host:config.authority, "x-mwp-proxy-proof":proof.toString("base64url"), "x-mwp-client-ip":"192.0.2.1",
     ...(method==="POST"?{origin:config.origin,"content-type":"application/x-www-form-urlencoded"}:{}),
     ...(cookie?{cookie}:{}), ...overrides};
-  const req=Readable.from(form ? [Buffer.from(new URLSearchParams(form).toString())] : []);
+  const req=Readable.from(rawBody !== undefined ? [Buffer.from(rawBody)] : form ? [Buffer.from(new URLSearchParams(form).toString())] : []);
   Object.assign(req,{method,url:path,headers,socket:{remoteAddress:peer},
     rawHeaders:[...Object.entries(headers).filter(([,v])=>v!==undefined).flat(),...raw]});
   return req;
@@ -178,4 +178,22 @@ test("existing production release gate remains unconditional even if a fully con
   await assert.rejects(()=>route(request("GET","/",{cookie}),res),err=>err.status===503);
   assert.deepEqual(s.calls,[]);
   assert.equal(s.streams.length,0);
+});
+
+test("protected forms reject ambiguous Content-Type and invalid percent/UTF-8 before credential verification",async t=>{
+  const s=setup(t);
+  for(const [suffix,opts,status] of [
+    ["%FF",{},400],["%ZZ",{},400],["%C0%AF",{},400],
+    ["synthetic-only",{raw:["Content-Type","application/x-www-form-urlencoded"]},415],
+    ["synthetic-only",{overrides:{"content-type":"application/x-www-form-urlencoded;charset=iso-8859-1"}},415]
+  ]){
+    const pre=await s.send("GET","/login");
+    const cookie=pre.headers["set-cookie"].split(";")[0];
+    const csrf=pre.body.match(/name="csrf" value="([^"]+)"/)[1];
+    const result=await s.send("POST","/login",{cookie,rawBody:"name=test-dj&password="+suffix+"&csrf="+csrf,...opts});
+    assert.equal(result.statusCode,status);
+    assert.equal((await s.send("POST","/login",{cookie,form:{name:"test-dj",password:"synthetic-only",csrf}})).statusCode,403);
+  }
+  assert.equal(s.verifyCalls(),0);
+  assert.deepEqual(s.calls,[]);
 });

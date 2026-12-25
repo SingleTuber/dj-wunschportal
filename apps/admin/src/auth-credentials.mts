@@ -78,7 +78,8 @@ export function passwordValid(password: unknown): password is string {
   return typeof password === "string" && password.length > 0 && password.length <= 256 &&
     Buffer.byteLength(password, "utf8") <= 256 && Buffer.from(password, "utf8").toString("utf8") === password;
 }
-async function derive(password: string, salt: Buffer): Promise<Buffer> {
+export async function deriveCredential(password: string, salt: Buffer): Promise<Buffer> {
+  if (!passwordValid(password) || !Buffer.isBuffer(salt) || salt.length < 16 || salt.length > 32) throw new Error("Invalid KDF input.");
   return new Promise((resolve, reject) => {
     scrypt(password, salt, 32, options, (error, key) => error ? reject(new Error("Admin verifier unavailable.")) : resolve(key));
   });
@@ -97,7 +98,7 @@ export function createAccountVerifier(accounts: readonly Account[]): AccountVeri
     busy = true;
     try {
       const account = accounts.find(row => row.name === name && row.enabled);
-      const key = await derive(password, account ? Buffer.from(account.salt, "base64url") : dummySalt);
+      const key = await deriveCredential(password, account ? Buffer.from(account.salt, "base64url") : dummySalt);
       try {
         const match = timingSafeEqual(key, account ? Buffer.from(account.hash, "base64url") : dummyHash);
         return account && match ? Object.freeze({ id: account.id, role: account.role }) : undefined;

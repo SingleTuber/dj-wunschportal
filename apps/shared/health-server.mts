@@ -48,7 +48,7 @@ export function webHandler(config: WebConfig, route: PortalRoute, ready: ReadyPr
   };
 }
 
-export async function startHealthServer(config: WebConfig, route: PortalRoute, readyProbe: ReadyProbe) {
+export async function startHealthServer(config: WebConfig, route: PortalRoute, readyProbe: ReadyProbe, onClose: () => void = () => {}) {
   let started = false, stopping = false;
   const servers: Server[] = [];
   const ready = async () => {
@@ -63,6 +63,7 @@ export async function startHealthServer(config: WebConfig, route: PortalRoute, r
     if (stopping) return;
     stopping = true;
     started = false;
+    try { onClose(); } catch { process.exitCode = 1; }
     for (const server of servers) { server.close(); server.closeAllConnections(); }
   };
   const fatal = () => { process.exitCode = 1; console.error("Webdienst konnte nicht gestartet oder betrieben werden."); close(); };

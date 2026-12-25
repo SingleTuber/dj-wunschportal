@@ -2,8 +2,8 @@
 # Only for an explicitly authorized disposable Linux CI runner with an empty Docker daemon.
 # Never run on mwp-server or against production Docker; no global cleanup.
 set -Eeuo pipefail
-[[ "${CI:-}" == true && "${MWP_ALLOW_ISOLATED_DOCKER_TEST:-}" == YES && "$(id -u)" == 0 ]] || {
-  echo "MWP_COMPOSE_SMOKE=REFUSED (requires disposable root CI and explicit opt-in)" >&2; exit 2;
+[[ "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${MWP_ALLOW_ISOLATED_DOCKER_TEST:-}" == YES && "$(id -u)" == 0 ]] || {
+  echo "MWP_COMPOSE_SMOKE=REFUSED (requires disposable GitHub-hosted root CI and explicit opt-in)" >&2; exit 2;
 }
 [[ -z "${DOCKER_HOST:-}" && -z "${DOCKER_CONTEXT:-}" ]] || exit 2
 [[ "$(docker context show)" == default && -z "$(docker ps -aq)" ]] || exit 2
@@ -84,16 +84,21 @@ done
 for net in guest dj; do
   docker network inspect "${project}_$net" | node -e 'const x=JSON.parse(require("fs").readFileSync(0))[0];if(!x.Internal||!x.EnableIPv6||Object.keys(x.Containers).length!==1)process.exit(1)'
 done
+echo "MWP_CONTAINER_INSPECT=PASS"
 for svc in gateway admin; do
   "${compose[@]}" exec -T "$svc" node --input-type=module - "$svc" <<'JS'
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 const s=process.argv[2],guest=s==="gateway", own=guest?"guest":"admin",other=guest?"admin":"guest";
 assert.equal(process.getuid(), guest?10002:10003);
-assert(process.getgroups().includes(guest?11001:11002));
+assert.equal(process.getgid(),guest?10002:10003);
+assert.deepEqual(process.getgroups().sort((a,b)=>a-b),guest?[10002,11001]:[10003,11002]);
 assert.equal(fs.statSync("/ipc/"+own).mode&0o7777,0o2750);
 assert.equal(fs.statSync("/ipc/"+own+"/core.sock").mode&0o777,0o660);
+assert.equal(fs.statSync("/ipc/"+own+"/core.sock").uid,10001);
+assert.equal(fs.statSync("/ipc/"+own+"/core.sock").gid,guest?11001:11002);
 for(const p of ["/ipc/"+other,"/data/portal.sqlite","/ipc/lock/core.lock","/var/run/docker.sock"])assert.throws(()=>fs.statSync(p));
 assert.throws(()=>fs.writeFileSync("/app/forbidden","x"));
 assert.throws(()=>fs.writeFileSync("/ipc/"+own+"/forbidden","x"));
@@ -103,8 +108,38 @@ async function request(method,path) {
 assert.equal(await request("GET","/health/ready"),200);
 assert.equal(await request("GET",guest?"/requests":"/submissions"),403);
 assert.equal(await request("POST",guest?"/event/end":"/requests"),403);
+// With even the correct per-service proof, a peer from the container itself is denied.
+const host=guest?"music.example.test":"dj.example.test";
+const proof=fs.readFileSync("/run/mwp-secrets/proxy","utf8").trim();
+const ownAddrs=guest?["172.29.220.2","fd42:abcd:220::2"]:["172.29.221.2","fd42:abcd:221::2"];
+const otherAddrs=guest?["172.29.221.2","fd42:abcd:221::2"]:["172.29.220.2","fd42:abcd:220::2"];
+for(const hostname of ownAddrs){
+ const status=await new Promise((resolve,reject)=>{
+  const r=http.get({hostname,port:guest?3100:3101,path:guest?"/wunsch":"/",headers:{host,"x-mwp-proxy-proof":proof,"x-mwp-client-ip":"192.0.2.23"},signal:AbortSignal.timeout(3000)},res=>{res.resume();res.on("end",()=>resolve(res.statusCode))});
+  r.on("error",reject);
+ });
+ assert.equal(status,403,"untrusted peer must not reach release gate");
+}
+function unreachable(host,port){
+ return new Promise((resolve,reject)=>{
+  const s=net.createConnection({host,port});s.setTimeout(3000);
+  s.once("connect",()=>{s.destroy();reject(Error("unexpected TCP connection"));});
+  s.once("timeout",()=>{s.destroy();resolve();});
+  s.once("error",e=>{s.destroy();if(["ENETUNREACH","EHOSTUNREACH","ECONNREFUSED","ETIMEDOUT","EACCES","EPERM"].includes(e.code))resolve();else reject(e);});
+ });
+}
+for(const address of otherAddrs)await unreachable(address,guest?3101:3100);
+for(const address of ownAddrs)await unreachable(address,3190);
+// Internal bridge must not install a usable default IPv4 or IPv6 route.
+// The Linux IPv6 table includes reject/default entries; only a non-reject route is a failure.
+const v4=fs.readFileSync("/proc/net/route","utf8").trim().split("\n").slice(1).map(l=>l.trim().split(/\s+/));
+assert(!v4.some(r=>r[1]==="00000000"&&(parseInt(r[3],16)&1)),"unexpected IPv4 default");
+const v6=fs.readFileSync("/proc/net/ipv6_route","utf8").trim().split("\n").map(l=>l.trim().split(/\s+/));
+assert(!v6.some(r=>r[0]==="0".repeat(32)&&r[1]==="00"&&r[9]!=="lo"&&(parseInt(r[8],16)&1)&&!(parseInt(r[8],16)&0x200)),"unexpected IPv6 default");
+
 JS
 done
+echo "MWP_IPC_AND_NETWORK_ISOLATION=PASS"
 # Host-to-bridge request: a valid peer/proof must reach only the 503 release gate.
 # Test v4/v6, missing/wrong proof, mismatched Host/Origin; never print proof.
 node --input-type=module - "$root" <<'JS'
@@ -128,6 +163,7 @@ for(const [v4,v6,host,port,file,path] of [
  }
 }
 JS
+echo "MWP_PROXY_PEER_PROOF_MATRIX=PASS"
 # Test event is created through the admin-only scoped IPC endpoint, not the gated web handler.
 "${compose[@]}" exec -T admin node --input-type=module - <<'JS'
 import assert from "node:assert/strict"; import http from "node:http";
@@ -153,4 +189,5 @@ const event=await new Promise((resolve,reject)=>{
 });
 assert.equal(event.name,"synthetic-ci-event");
 JS
+echo "MWP_RESTART_PERSISTENCE=PASS"
 echo "MWP_COMPOSE_SMOKE=PASS (foundation only; web services intentionally gated)"

@@ -1,11 +1,10 @@
-# Private preparation draft. Install as .github/workflows/ci.yml only
-# after publication approval and security review.
+# Hosted standard runners only. No artifact/cache upload or production deployment.
 name: MWP artifact-free CI
 on:
   pull_request:
     branches: [main, develop]
   push:
-    branches: [main, develop]
+    branches: [main, develop, feat/deploy-01-produktivfaehigkeit]
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,3 +56,56 @@ jobs:
       - name: Record summary
         run: |
           printf '### Regression tests passed\n- OS: %s\n- Commit: %s\n- No artifact/cache upload configured\n' "$RUNNER_OS" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+  native-compose:
+    # DEPLOY-01.02A: only the authorized feature branch; never a production runner.
+    if: github.repository == 'SingleTuber/dj-wunschportal' && github.ref == 'refs/heads/feat/deploy-01-produktivfaehigkeit' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js without caching
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+          check-latest: false
+      - name: Verify native toolchain and Docker runner
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(node -p 'process.versions.node')" = '24.21.0'
+          if [[ "$(npm --version)" != '11.19.0' ]]; then
+            npm install --global npm@11.19.0 --ignore-scripts --no-audit --no-fund
+          fi
+          test "$(npm --version)" = '11.19.0'
+          test "$(docker context show)" = default
+          test -z "$(docker ps -aq)"
+          docker version --format '{{.Server.Version}}'
+          docker compose version
+          echo "COMMIT_SHA=$GITHUB_SHA"
+      - name: Build locked sources for host-side preflight
+        id: foundation
+        run: |
+          set -euo pipefail
+          npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+          npm run build
+      - name: Native Compose IPC network and restart checks
+        run: |
+          set -euo pipefail
+          sudo env PATH="$PATH" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted MWP_ALLOW_ISOLATED_DOCKER_TEST=YES bash scripts/smoke-compose.sh
+      - name: Scan all final runtime images without upload
+        if: ${{ !cancelled() && steps.foundation.outcome == 'success' }}
+        run: bash scripts/ci-scan-images.sh
+      - name: Verify no tracked changes
+        if: ${{ !cancelled() }}
+        run: git diff --exit-code

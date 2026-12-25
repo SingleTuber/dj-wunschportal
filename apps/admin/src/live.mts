@@ -6,6 +6,8 @@ const warning = document.querySelector("#list-warning");
 let revision = 0;
 let retry;
 let delay = 1000;
+let ended = false;
+const authenticated = target.dataset?.authenticated === "true";
 
 // Keep native form submission and redirects. Remember only the view in this tab.
 const viewKey = "mwp-dj-view";
@@ -44,10 +46,20 @@ target.addEventListener("submit", event => {
 });
 
 async function refreshList() {
+  if (ended) return;
   clearTimeout(retry);
   const current = ++revision;
   try {
     const response = await fetch("/liste", { signal: AbortSignal.timeout(10000) });
+    if (current !== revision || ended) return;
+    if (authenticated && response.status === 401) {
+      ended = true;
+      clearTimeout(retry);
+      reconnect.stop();
+      target.replaceChildren();
+      location.replace("/login");
+      return;
+    }
     if (!response.ok) throw new Error("Liste nicht verfügbar");
     const html = await response.text();
     if (current !== revision) return;
@@ -74,4 +86,4 @@ async function refreshList() {
   }
 }
 
-follow("/ereignisse", refreshList);`;
+const reconnect = follow("/ereignisse", refreshList, authenticated ? refreshList : undefined);`;

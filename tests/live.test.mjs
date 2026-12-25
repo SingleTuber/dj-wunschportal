@@ -20,7 +20,7 @@ function browser(script, { fetch, elements = {}, replace, BroadcastChannel, sess
   const target = {
     innerHTML: "initial", addEventListener() {},
     querySelector: () => null, querySelectorAll: () => [],
-    replaceChildren(content) { this.innerHTML = content.innerHTML; }
+    replaceChildren(content) { this.innerHTML = content?.innerHTML ?? ""; }
   };
   const warning = { hidden: true };
   const connection = { hidden: true };
@@ -244,4 +244,26 @@ test("DJ-Aktion merkt die Ansicht einmalig im selben Tab und nur für denselben 
   assert.equal(storage.size, 0);
   sessionStorage.setItem = () => { throw new Error("gesperrt"); };
   assert.doesNotThrow(() => next.act());
+});
+
+test("Authentifizierte DJ-Liste beendet Wiederverbindung nach 401 und wechselt zur Anmeldung", async () => {
+  let redirect;
+  const b = browser(liveScript, {
+    fetch: async () => new Response("", { status: 401 }),
+    replace: url => { redirect = url; }
+  });
+  // Separate protected page uses a DOM marker rather than changing the regular local workflow.
+  const protectedTarget = { ...b.target, dataset: { authenticated: "true" } };
+  const secured = browser(liveScript, {
+    elements: { "#wishes": protectedTarget },
+    fetch: async () => new Response("", { status: 401 }),
+    replace: url => { redirect = url; }
+  });
+  await secured.sources[0].send("changed");
+  assert.equal(redirect, "/login");
+  assert.equal(secured.sources[0].readyState, 2);
+  assert.equal(protectedTarget.innerHTML, "");
+  assert.equal(secured.timeouts.size, 0);
+  secured.reconnect.onclick();
+  assert.equal(secured.sources.length, 1);
 });

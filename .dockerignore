@@ -1,0 +1,11 @@
+# Deny by default; only the Dockerfile's required sources enter the build context.
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!tsconfig.json
+!apps/
+!apps/**/
+!apps/**/*.mts
+!scripts/
+!scripts/healthcheck.mjs

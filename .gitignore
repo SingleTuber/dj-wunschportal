@@ -20,3 +20,14 @@ coverage/
 *.log
 playwright-report/
 test-results/
+
+# Private deployment files (never commit these or real runtime mounts)
+secrets/
+credentials/
+runtime/
+*.pem
+*.key
+*.bundle
+*.tar
+*.tgz
+*.zip

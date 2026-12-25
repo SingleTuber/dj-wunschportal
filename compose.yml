@@ -1,0 +1,165 @@
+# DEPLOY-01.02 foundation: both production web handlers are intentionally gated.
+# Render and test only with approved, isolated test configuration; not a deployment approval.
+name: mwp
+x-runtime: &runtime
+  platform: linux/amd64
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  stop_grace_period: 30s
+  mem_limit: 512m
+  pids_limit: 64
+  ulimits:
+    nofile:
+      soft: 4096
+      hard: 4096
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+x-health: &health
+  interval: 15s
+  timeout: 3s
+  retries: 3
+  start_period: 30s
+services:
+  core:
+    <<: *runtime
+    build:
+      context: .
+      target: core
+    user: "10001:10001"
+    group_add: ["11001", "11002"]
+    cpus: 1.5
+    network_mode: none
+    environment:
+      MWP_MODE: production
+      MWP_CORE_GUEST_SOCKET: /ipc/guest/core.sock
+      MWP_CORE_ADMIN_SOCKET: /ipc/admin/core.sock
+      MWP_DB_PATH: /data/portal.sqlite
+    volumes:
+      - type: bind
+        source: ${MWP_GUEST_IPC_DIR:?Provide a verified guest IPC directory}
+        target: /ipc/guest
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${MWP_ADMIN_IPC_DIR:?Provide a verified admin IPC directory}
+        target: /ipc/admin
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${MWP_CORE_LOCK_DIR:?Provide a verified Core lock directory}
+        target: /ipc/lock
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${MWP_DATA_DIR:?Provide a verified database directory}
+        target: /data
+        bind: {create_host_path: false}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "node", "/app/scripts/healthcheck.mjs", "core", "ready"]
+  gateway:
+    <<: *runtime
+    build:
+      context: .
+      target: gateway
+    user: "10002:10002"
+    group_add: ["11001"]
+    cpus: 1.0
+    depends_on:
+      core: {condition: service_healthy}
+    environment:
+      MWP_MODE: production
+      MWP_GATEWAY_PORT: "3100"
+      MWP_CORE_GUEST_SOCKET: /ipc/guest/core.sock
+      MWP_LISTEN_ADDRESSES: "${MWP_GATEWAY_V4:?},${MWP_GATEWAY_V6:?}"
+      MWP_TRUSTED_PROXY_PEERS: "${MWP_GUEST_BRIDGE_V4:?},${MWP_GUEST_BRIDGE_V6:?}"
+      MWP_PUBLIC_GUEST_ORIGIN: "${MWP_PUBLIC_GUEST_ORIGIN:?}"
+      MWP_ADMIN_ORIGIN: "${MWP_ADMIN_ORIGIN:?}"
+      MWP_PROXY_SECRET_FILE: /run/mwp-secrets/proxy
+      MWP_HEALTH_PORT: "3190"
+    volumes:
+      - type: bind
+        source: ${MWP_GUEST_IPC_DIR:?}
+        target: /ipc/guest
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${MWP_GATEWAY_PROOF_FILE:?}
+        target: /run/mwp-secrets/proxy
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      guest:
+        ipv4_address: "${MWP_GATEWAY_V4:?}"
+        ipv6_address: "${MWP_GATEWAY_V6:?}"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "node", "/app/scripts/healthcheck.mjs", "gateway", "ready"]
+  admin:
+    <<: *runtime
+    build:
+      context: .
+      target: admin
+    user: "10003:10003"
+    group_add: ["11002"]
+    cpus: 1.0
+    depends_on:
+      core: {condition: service_healthy}
+    environment:
+      MWP_MODE: production
+      MWP_ADMIN_PORT: "3101"
+      MWP_CORE_ADMIN_SOCKET: /ipc/admin/core.sock
+      MWP_LISTEN_ADDRESSES: "${MWP_ADMIN_V4:?},${MWP_ADMIN_V6:?}"
+      MWP_TRUSTED_PROXY_PEERS: "${MWP_ADMIN_BRIDGE_V4:?},${MWP_ADMIN_BRIDGE_V6:?}"
+      MWP_PUBLIC_GUEST_ORIGIN: "${MWP_PUBLIC_GUEST_ORIGIN:?}"
+      MWP_ADMIN_ORIGIN: "${MWP_ADMIN_ORIGIN:?}"
+      MWP_PROXY_SECRET_FILE: /run/mwp-secrets/proxy
+      MWP_ADMIN_CREDENTIAL_FILE: /run/mwp-secrets/credentials
+      MWP_HEALTH_PORT: "3190"
+    volumes:
+      - type: bind
+        source: ${MWP_ADMIN_IPC_DIR:?}
+        target: /ipc/admin
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${MWP_ADMIN_PROOF_FILE:?}
+        target: /run/mwp-secrets/proxy
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${MWP_ADMIN_CREDENTIAL_FILE:?}
+        target: /run/mwp-secrets/credentials
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      dj:
+        ipv4_address: "${MWP_ADMIN_V4:?}"
+        ipv6_address: "${MWP_ADMIN_V6:?}"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "node", "/app/scripts/healthcheck.mjs", "admin", "ready"]
+networks:
+  guest:
+    driver: bridge
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: "${MWP_GUEST_SUBNET_V4:?}"
+          gateway: "${MWP_GUEST_BRIDGE_V4:?}"
+        - subnet: "${MWP_GUEST_SUBNET_V6:?}"
+          gateway: "${MWP_GUEST_BRIDGE_V6:?}"
+  dj:
+    driver: bridge
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: "${MWP_ADMIN_SUBNET_V4:?}"
+          gateway: "${MWP_ADMIN_BRIDGE_V4:?}"
+        - subnet: "${MWP_ADMIN_SUBNET_V6:?}"
+          gateway: "${MWP_ADMIN_BRIDGE_V6:?}"

@@ -17,7 +17,7 @@ $env:MWP_DB_PATH = ':memory:'
 npm.cmd run start:local
 ```
 
-Der Testlauf kompiliert nach `dist/` und führt sechs Testdateien mit dem Node.js-Test-Runner aus. Sie prüfen Core-Status, HTTP-Dienste, Prozesskommunikation, Datenbankregeln, Portalabläufe und Live-Skripte. Nach Quelländerungen vor dem Neustart erneut `npm.cmd test` oder für einen reinen Build `npm.cmd run build` ausführen.
+Der Testlauf kompiliert nach `dist/` und führt die vorhandenen und zusätzlichen Testdateien mit dem Node.js-Test-Runner aus. Sie prüfen Core-Status, HTTP-Dienste, Prozesskommunikation, Datenbankregeln, Portalabläufe und Live-Skripte. Nach Quelländerungen vor dem Neustart erneut `npm.cmd test` oder für einen reinen Build `npm.cmd run build` ausführen.
 
 Der lokale Start verbindet Core, Gateway und DJ-Verwaltung. Der Core nutzt unter Windows eine Named Pipe und unter Linux einen Unix-Socket in einem eigenen temporären Verzeichnis. Das Startskript übergibt die interne Adresse über `MWP_CORE_ENDPOINT`. Den Start mit Strg+C beenden.
 
@@ -48,3 +48,38 @@ Einen Testabend starten, einen Wunsch senden, pausieren und die Prozesse mit Str
 Für die erste Installation eine leere Datenbank verwenden. Testdaten bleiben lokal. Bei einem alten Bestand ohne Tabelle `active_event` übernimmt der Core eine einzelne alte Veranstaltung automatisch. Bei mehreren alten Namen stoppt er ohne eindeutige Auswahl und rollt die Initialisierung zurück. Die Namen vorab lokal prüfen. Nur bei bewusster Übernahme vor dem ersten erfolgreichen Start `$env:MWP_EVENT_ID` auf den exakten alten Namen setzen. Anschließend die Variable im Testfenster wieder entfernen.
 
 Andere Altbestände bleiben separat erhalten. Sie erscheinen nicht im aktiven Abend und sein Ende löscht sie nicht. Eine vorhandene Tabelle `active_event` markiert die bereits erfolgte Umstellung. Bei einer Warnung über nicht zugeordnete Daten den Bestand separat prüfen. Ein erneuter Start mit anderer Auswahl reaktiviert keine alten Veranstaltungen.
+
+## DEPLOY-01.02: technische Grundlage (nicht zur Bereitstellung freigegeben)
+
+Der lokale Modus bleibt Standard und ist auf Loopback begrenzt. Produktion benötigt explizit
+`MWP_MODE=production`: Linux/amd64, drei feste nicht-root Identitäten, zwei getrennte
+interne Dual-Stack-Netze und Core mit `network_mode: none`. Gast- und DJ-IPC-Verzeichnisse
+werden getrennt eingebunden; ausschließlich der Core besitzt Datenbank- und Lockpfad.
+Proxy-Proof, Host, direkter Peer und Origin werden geprüft. Die öffentliche Gastseite und
+DJ-Weboberfläche antworten selbst bei korrektem Proof **absichtlich mit 503**, bis Anmeldung,
+Cookies und Überlastschutz in DEPLOY-01.03 umgesetzt und geprüft sind. Die beiden
+Web-Readiness-Checks bleiben entsprechend negativ. Health-Endpunkte sind intern.
+
+Die Compose-Datei enthält keine Standard-Subnetze, echten Hostpfade oder Secrets. Vor
+einem später ausdrücklich freigegebenen Start auf einem geeigneten Host das Manifest mit
+separater, privater Konfiguration rendern und prüfen (keine Konfiguration ins Log kopieren):
+
+```bash
+npm run build
+set -o pipefail
+docker compose --env-file /pfad/zur/privaten-konfiguration -p mwp config --format json |
+  node scripts/check-compose.mjs --host
+```
+
+Der Preflight prüft Konfiguration sowie vorhandene Mountquellen (Typ, Besitz, Modus,
+kanonischer Pfad, root-verwaltete Eltern). Er ersetzt weder die IPAM-/Firewall-Konfliktprüfung
+auf dem Zielhost noch die tatsächliche Containerinspektion und gibt keine Startfreigabe.
+Die konkrete Host-Provisionierung, Caddy-/DNS-/TLS-Einrichtung und Boot-/Firewall-Prüfung
+bleiben separat. Kein Produktivbetrieb aus diesem Zwischenstand.
+
+`scripts/smoke-compose.sh` ist ein noch nicht nativ ausgeführter Testentwurf für einen
+ausdrücklich freigegebenen, wegwerfbaren, Docker-fähigen Linux-CI-Runner mit leerem
+Docker-Daemon, Build und lokalem Docker-Kontext. Er verweigert ohne explizites CI-Opt-in
+und root, verwendet nur synthetische Netze/Pfade und entfernt ausschließlich sein
+eigenes Compose-Projekt und Testverzeichnis. Niemals auf dem Produktivserver ausführen.
+Die vollständige Compose-/Proxy-, Netzwerk-, Image- und Windows-Abnahme bleibt offen.

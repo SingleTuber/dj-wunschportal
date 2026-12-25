@@ -7,6 +7,7 @@ let revision = 0;
 let retry;
 let delay = 1000;
 let ended = false;
+let protectedActive = false, protectedPending = false, cooldown;
 const authenticated = target.dataset?.authenticated === "true";
 
 // Keep native form submission and redirects. Remember only the view in this tab.
@@ -48,6 +49,8 @@ target.addEventListener("submit", event => {
 async function refreshList() {
   if (ended) return;
   clearTimeout(retry);
+  retry = undefined;
+  let retryAfter = 0;
   const current = ++revision;
   try {
     const response = await fetch("/liste", { signal: AbortSignal.timeout(10000) });
@@ -60,7 +63,13 @@ async function refreshList() {
       location.replace("/login");
       return;
     }
-    if (!response.ok) throw new Error("Liste nicht verfügbar");
+    if (!response.ok) {
+      if(authenticated && response.status===429){
+        const value=response.headers?.get("Retry-After");
+        if(typeof value==="string"&&/^[1-9]\\d{0,3}$/.test(value))retryAfter=Number(value)*1000;
+      }
+      throw new Error("Liste nicht verfügbar");
+    }
     const html = await response.text();
     if (current !== revision) return;
     if (!html.trim()) throw new Error("Leere Liste");
@@ -81,9 +90,34 @@ async function refreshList() {
   } catch {
     if (current !== revision) return;
     warning.hidden = false;
-    retry = setTimeout(refreshList, delay);
+    retry = setTimeout(()=>{retry=undefined;return authenticated?requestRefresh():refreshList();},Math.max(delay,retryAfter));
     delay = Math.min(delay * 2, 15000);
   }
 }
 
-const reconnect = follow("/ereignisse", refreshList, authenticated ? refreshList : undefined);`;
+// An authenticated DJ tab issues one GET at a time and at most two per second
+// after successful completion. A burst only marks the view dirty; the trailing
+// refresh always retrieves the newest state. An error retains the retry timer.
+async function flushProtected(){
+  if(ended)return;
+  protectedPending=false;
+  protectedActive=true;
+  try { await refreshList(); }
+  finally {
+    protectedActive=false;
+    if(!ended&&retry===undefined){
+      cooldown=setTimeout(()=>{
+        cooldown=undefined;
+        if(protectedPending)return flushProtected();
+      },500);
+    }
+  }
+}
+function requestRefresh(){
+  if(!authenticated)return refreshList();
+  if(ended)return;
+  protectedPending=true;
+  if(protectedActive||cooldown!==undefined||retry!==undefined)return;
+  return flushProtected();
+}
+const reconnect = follow("/ereignisse", requestRefresh, authenticated ? requestRefresh : undefined);`;

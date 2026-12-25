@@ -138,6 +138,7 @@ export function createAdminPortal({ callCore, relayEvents }: Pick<ReturnType<typ
         return redirect(res, "/");
       } catch (error) {
         if (!(error instanceof HttpError)) throw error;
+        if(error.status===429&&error.retryAfter!==undefined)res.setHeader("Retry-After",String(error.retryAfter));
         if (error.status === 409 && path === "/submissions/limits") {
           const list = await loadList();
           if (!list || list.event.id !== form.get("eventId")) {

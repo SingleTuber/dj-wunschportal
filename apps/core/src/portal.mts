@@ -1,3 +1,4 @@
+import { SseWriter, ssePolicy } from "../../shared/sse-writer.mjs";
 import { isEventId, isGuestHash } from "../../shared/guest-identity.mjs";
 import { DatabaseSync } from "node:sqlite";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -57,9 +58,14 @@ export function openPortal(productionPath?: string) {
       return true;
     } catch (error) { recordDatabaseError(error); return false; }
   }
-  const listeners = new Set<ServerResponse>();
+  const listeners = new Map<ServerResponse, SseWriter>();
   type Owner = { hash: string; eventId?: string };
-  const guestListeners = new Map<ServerResponse, Owner | undefined>();
+  const guestListeners = new Map<ServerResponse, {owner:Owner|undefined;writer:SseWriter}>();
+  const heartbeat=setInterval(()=>{
+    for(const writer of listeners.values())writer.write(": heartbeat\n\n");
+    for(const {writer} of guestListeners.values())writer.write(": heartbeat\n\n");
+  },ssePolicy.heartbeat);
+  heartbeat.unref();
 
   function submissionState(owner?: Owner) {
     const event = events.current();
@@ -71,10 +77,10 @@ export function openPortal(productionPath?: string) {
     });
   }
   function notify(intakeChanged = false, guestHash?: string) {
-    for (const listener of listeners) listener.write("data: changed\n\n");
-    for (const [listener, owner] of guestListeners) {
+    for (const writer of listeners.values()) writer.write("data: changed\n\n");
+    for (const {writer,owner} of guestListeners.values()) {
       if (intakeChanged || (guestHash && guestHash === owner?.hash)) {
-        listener.write("data: " + submissionState(owner) + "\n\n");
+        writer.write("data: " + submissionState(owner) + "\n\n");
       }
     }
   }
@@ -84,9 +90,10 @@ export function openPortal(productionPath?: string) {
 
   function stopStreams() {
     ending = true;
-    for (const listener of listeners) listener.end();
+    clearInterval(heartbeat);
+    for (const writer of listeners.values()) writer.end();
     listeners.clear();
-    for (const listener of guestListeners.keys()) listener.end();
+    for (const {writer} of guestListeners.values()) writer.end();
     guestListeners.clear();
   }
   return {
@@ -187,10 +194,12 @@ export function openPortal(productionPath?: string) {
         if (ending) throw new HttpError(503, "Der Core wird beendet.");
         const guest = req.url === "/submissions/events";
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-        res.write("data: " + (guest ? submissionState(owner) : "ready") + "\n\n");
-        if (guest) guestListeners.set(res, owner);
-        else listeners.add(res);
-        res.once("close", () => guest ? guestListeners.delete(res) : listeners.delete(res));
+        const writer=new SseWriter(res);
+        if (guest) guestListeners.set(res, {owner,writer});
+        else listeners.set(res,writer);
+        const remove=()=>{guest?guestListeners.delete(res):listeners.delete(res);res.removeListener("close",remove);res.removeListener("finish",remove);};
+        res.once("close",remove);res.once("finish",remove);
+        writer.write("data: " + (guest ? submissionState(owner) : "ready") + "\n\n");
         return;
       }
       const match = /^\/requests\/([1-9]\d*)\/(reserved|played|rejected)$/.exec(req.url ?? "");

@@ -269,3 +269,32 @@ test("Authentifizierte DJ-Liste beendet Wiederverbindung nach 401 und wechselt z
   secured.reconnect.onclick();
   assert.equal(secured.sources.length, 1);
 });
+
+test("Authentifizierte DJ-Liste bündelt 200 Live-Signale ohne parallele Abrufe und holt neuesten Stand nach",async()=>{
+  const delayed=Promise.withResolvers();let calls=0;
+  const base=browser(liveScript);
+  const target={...base.target,dataset:{authenticated:"true"}};
+  const b=browser(liveScript,{elements:{"#wishes":target},fetch:async()=>{
+    calls++;return calls===1?{ok:true,text:()=>delayed.promise}:new Response("Neuester Stand");
+  }});
+  const first=b.sources[0].send("ready");await Promise.resolve();
+  for(let i=0;i<200;i++)await b.sources[0].send("changed");
+  assert.equal(calls,1);
+  delayed.resolve("Zwischenstand");await first;
+  assert.equal(target.innerHTML,"Zwischenstand");assert.equal([...b.timeouts.values()][0],500);
+  await b.tick();assert.equal(calls,2);assert.equal(target.innerHTML,"Neuester Stand");
+  await b.tick();assert.equal(b.timeouts.size,0);
+});
+test("Authentifizierte DJ-Liste respektiert Retry-After und bündelt Änderungen auch während Überlast",async()=>{
+  let calls=0;
+  const base=browser(liveScript),target={...base.target,dataset:{authenticated:"true"}};
+  const b=browser(liveScript,{elements:{"#wishes":target},fetch:async()=>{
+    calls++;return calls===1?new Response("",{status:429,headers:{"Retry-After":"3"}}):new Response("Wieder aktuell");
+  }});
+  await b.sources[0].send("changed");
+  assert.equal(b.warning.hidden,false);assert.equal([...b.timeouts.values()][0],3000);
+  for(let i=0;i<20;i++)await b.sources[0].send("changed");
+  assert.equal(calls,1);await b.tick();assert.equal(calls,2);
+  assert.equal(target.innerHTML,"Wieder aktuell");assert.equal(b.warning.hidden,true);
+  await b.tick();assert.equal(b.timeouts.size,0);
+});

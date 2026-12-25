@@ -1,8 +1,13 @@
 import { request, type IncomingMessage, type ServerResponse } from "node:http";
+import { SseWriter } from "./sse-writer.mjs";
 import { HttpError } from "./portal-http.mjs";
 import { coreRouteAllowed, type Scope } from "./core-policy.mjs";
 import { isGuestOwner, type GuestOwner } from "./guest-identity.mjs";
 import type { WebConfig } from "./runtime-config.mjs";
+
+function retryAfter(value: unknown): number | undefined {
+  return typeof value==="string"&&/^[1-9]\d{0,3}$/.test(value)?Number(value):undefined;
+}
 
 export function createCoreClient(config: WebConfig) {
   const scope: Scope = config.mode === "local" ? "local" : config.service === "gateway" ? "guest" : "admin";
@@ -33,10 +38,11 @@ export function createCoreClient(config: WebConfig) {
       });
       // Bound the IPC response without altering the usual local regression behavior.
       const chunks: Buffer[] = [];
+      const limit=scope==="guest"?128*1024:scope==="admin"?2*1024*1024:8*1024*1024;
       let size = 0;
       for await (const chunk of response) {
         size += chunk.length;
-        if (size > 8 * 1024 * 1024) {
+        if (size > limit) {
           response.destroy();
           throw new HttpError(503, "Der Core ist gerade nicht erreichbar.");
         }
@@ -44,7 +50,7 @@ export function createCoreClient(config: WebConfig) {
       }
       const text = Buffer.concat(chunks).toString("utf8");
       if ((response.statusCode ?? 500) >= 400) {
-        throw new HttpError(response.statusCode ?? 500, text);
+        throw new HttpError(response.statusCode ?? 500, text, retryAfter(response.headers["retry-after"]));
       }
       return text;
     } catch (error) {
@@ -64,20 +70,32 @@ export function createCoreClient(config: WebConfig) {
       if (res.destroyed || res.writableEnded) { response.destroy(); return; }
       if (response.statusCode !== 200 || response.headers["content-type"] !== "text/event-stream") {
         response.destroy();
-        if (!res.headersSent) res.writeHead(503);
+        if (!res.headersSent) {
+          const overloaded=response.statusCode===429;
+          if(overloaded)res.setHeader("Retry-After",String(retryAfter(response.headers["retry-after"])??1));
+          res.writeHead(overloaded?429:503,{"cache-control":"no-store"});
+        }
         res.end();
         return;
       }
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-      response.on("error", () => res.end());
-      response.pipe(res);
+      const writer=new SseWriter(res);
+      const resume=()=>{if(!response.destroyed)response.resume();};
+      response.on("data",(chunk:Buffer)=>{
+        if(!writer.write(chunk)){response.pause();if(!res.destroyed)res.once("drain",resume);}
+      });
+      response.once("end",()=>writer.end());
+      response.once("error",()=>writer.destroy());
+      response.once("aborted",()=>writer.destroy());
+      res.once("close",()=>res.removeListener("drain",resume));
     });
     const connectTimeout = setTimeout(() => req.destroy(new Error("IPC connect timeout")), 6000);
     connectTimeout.unref();
     res.once("close", () => { clearTimeout(connectTimeout); stream?.destroy(); req.destroy(); });
     req.once("error", () => {
       clearTimeout(connectTimeout);
-      if (!res.headersSent && !res.destroyed) res.writeHead(503);
+      if(res.destroyed||res.writableEnded)return;
+      if (!res.headersSent) res.writeHead(503);
       res.end();
     });
     req.end();

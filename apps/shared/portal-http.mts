@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 export class HttpError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, readonly retryAfter?: number) {
     super(message);
     this.status = status;
   }
@@ -19,6 +19,9 @@ export async function readForm(req: IncomingMessage, strict = false): Promise<UR
     if (types.length !== 1 || !/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
       throw new HttpError(415, "Bitte verwende das Formular.");
     }
+  }
+  if (strict && req.headers["content-length"] !== undefined && Number(req.headers["content-length"]) > 8192) {
+    throw new HttpError(413, "Die Eingabe ist zu lang.");
   }
   const chunks: Buffer[] = [];
   let size = 0;
@@ -65,6 +68,12 @@ export function reply(res: ServerResponse, status: number, body: string, type = 
 export function fail(res: ServerResponse, error: unknown) {
   if (res.destroyed || res.writableEnded) return;
   if (res.headersSent) { res.end(); return; }
+  if (error instanceof HttpError && error.status === 413) res.setHeader("Connection","close");
+  if (error instanceof HttpError && error.status === 429 && error.retryAfter !== undefined) {
+    res.setHeader("Retry-After", String(error.retryAfter));
+    // Do not allow an unconsumed request body to retain an overloaded keep-alive connection.
+    res.setHeader("Connection", "close");
+  }
   reply(res, error instanceof HttpError ? error.status : 500,
     error instanceof HttpError ? error.message : "Die Anfrage konnte nicht verarbeitet werden.");
 }

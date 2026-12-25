@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ProductionWebConfig } from "../../shared/runtime-config.mjs";
+import { TrafficBudget, trafficPolicies } from "../../shared/traffic-budget.mjs";
 import { checkProductionRequest } from "../../shared/request-guard.mjs";
 import { HttpError, readForm, redirect, reply } from "../../shared/portal-http.mjs";
 import { escapeHtml, page } from "../../shared/page.mjs";
@@ -51,7 +52,8 @@ function unavailable(res: ServerResponse, retryAfter: number) {
 export function createAdminAuthRoute(config: ProductionWebConfig, route: AdminRoute, challenges: ChallengeStore,
     sessions: SessionStore, login: LoginGate): AdminRoute {
   if (config.mode !== "production" || config.service !== "admin") throw new Error("Admin security configuration required.");
-  return async (req, res) => {
+  const budget=new TrafficBudget(trafficPolicies.admin);
+  const dispatch: AdminRoute = async (req, res) => {
     const client = checkProductionRequest(req, config);
     const path = req.url ?? "";
     const sessionCookie = readAdminCookie(req.rawHeaders, adminCookies.session);
@@ -121,5 +123,9 @@ export function createAdminAuthRoute(config: ProductionWebConfig, route: AdminRo
     const active = sessions.lookup(sessionCookie, true);
     if (!active) unauthorized();
     return route(req, res, { session: active, form: approved });
+  };
+  return async (req,res)=>{
+    const source=checkProductionRequest(req,config);
+    return budget.run(res,{source,post:req.method==="POST",stream:req.method==="GET"&&req.url==="/ereignisse"},()=>dispatch(req,res));
   };
 }

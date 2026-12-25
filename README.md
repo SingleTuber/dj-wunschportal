@@ -139,3 +139,43 @@ von Cookies kann Browserlimits beeinflussen. Die 24 Stunden sind keine serversei
 Sitzungsablaufgarantie; der ergänzende Überlastschutz bleibt F11 vorbehalten.
 Der isolierte native Gasttest in `scripts/smoke-compose.sh` verwendet ausschließlich
 synthetische Daten. Der feste HTTP-503-Release-Gate bleibt unverändert aktiv.
+
+### DEPLOY-01.03D: Überlastschutz (lokaler Implementierungsstand)
+
+Die produktiven Routings erhalten vor Formverarbeitung/IPC getrennte, flüchtige
+Budgets. Der Gateway zählt alle freigegebenen HTTP-Anfragen (100/s, Burst 250),
+je normalisierter Quelle (100/s, Burst 220), und POSTs separat (global 20/s,
+Burst 220; je Quelle 15/s, Burst 210). Pro bestehender Gastkennung zusätzlich
+maximal 5 POST-Versuche je 10 Sekunden. Gast-SSE: 400 global, 300 je Quelle,
+3 je Gastkennung; kurze Requests: 64 gleichzeitig. DJ: 16 kurze Requests,
+8 Streams global/2 je gültiger Session; eigener Request-/POST- und Login-Schutz.
+Core erzwingt unabhängige Gast-/Admin-Scope-Caps und eigene Rate-/Healthbudgets.
+Die angemeldete DJ-Ansicht bündelt schnelle SSE-Änderungen in je einem
+laufenden Listenabruf mit 500 ms Mindestpause nach Erfolg und beachtet
+Retry-After bei HTTP 429; kein verlorenes abschließendes Aktualisierungssignal.
+IPv4-/IPv6-Quellen werden kanonisiert und nur flüchtig per HMAC gespeichert
+(IPv6 zunächst als Einzeladresse, kein /64-Bucketing). Je Limiter-Map maximal
+4096 Keys, Inaktivität TTL 10 Minuten, Bereinigung spätestens beim nächsten
+periodischen Zugriff (60 s); erschöpfte Maps bleiben fail-closed.
+
+Produktive Web-Socketcaps über beide IP-Listener gemeinsam: Gateway 560, Admin 64;
+Core-IPC getrennt: Gast 512, Admin 48; Web-Health 12 separat. In-flight-Slots
+bleiben bis Arbeits- und Antwortende belegt, auch bei vorzeitigem Clientabbruch.
+Header-/Request-Eingang bleibt zeitbegrenzt; Keepalive 5 s, Inaktivität 30 s,
+SSE-Heartbeat 15 s, SSE-Ausgabepuffer höchstens 64 KiB nach Anwendungsprüfung
+und maximal 10 s ohne Drain bei Backpressure. Langsame Streams werden gezielt
+beendet. IPC-Antworten (kurze Requests) Gateway 128 KiB, Admin 2 MiB; lokal
+weiterhin 8 MiB. Bei großen Beständen kann die Übersicht deshalb kontrolliert
+503 liefern; keine Begrenzung oder Löschung fachlicher Eventdaten durch diese
+Transportlimits. 429 mit Retry-After, kein automatisches Wiederholen eines POST.
+
+Die synthetische In-Process-Prüfung mit SQLite testet 200 Gastprofile an einer
+gemeinsamen IP, gestaffelte GET-/SSE-/POST-Wellen, 190 angenommene und 10
+Duplikat-Wünsche, DJ-Aktion, 300 Streams, Ablehnung und Erholung. Ein lokaler
+TCP-Test prüft einen nicht lesenden Client. Native Compose-Smoke prüft zusätzlich
+mit realem IPC und separatem testinternem Gateway-Listener 400 Core-Guest-Streams
+und authentifizierte DJ-Aktionen unter Last. Diese native Prüfung ist vorbereitet,
+noch nicht ausgeführt; keine Kapazitätsgarantie für den Zielhost oder sechs
+Stunden. Kein Schutzversprechen gegen volumetrische DDoS, gemeinsam genutzte
+CPU/SQLite oder unbegrenzt große angesammelte Eventbestände. Der feste
+Produktions-503-Gate und das harte Scanner-Gate bleiben unverändert.

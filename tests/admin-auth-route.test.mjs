@@ -141,17 +141,17 @@ test("authorized actual UI carries CSRF on event start, list actions, limits, co
   assert.equal((await s.send("GET","/gastlink.svg",{cookie})).statusCode,200);
 });
 test("every POST rejects missing, wrong, repeated CSRF, unknown fields and cross-origin before Core",async t=>{
-  const s=setup(t), {cookie,csrf}=await s.login();
+  // Independent auth cases must not exhaust the new shared POST burst budget.
+  // Limits themselves are exercised separately in traffic-budget.test.mjs.
   for(const [path,form] of writes){
+    const s=setup(t), {cookie,csrf}=await s.login();
     for(const invalid of [form,{...form,csrf:"invalid"},[...Object.entries(form),["csrf",csrf],["csrf",csrf]],{...form,csrf,extra:"x"}])
       assert.equal((await s.send("POST",path,{cookie,form:invalid})).statusCode,403,path);
     assert.equal((await s.send("POST",path,{cookie,form:{...form,csrf},overrides:{origin:"https://wrong.example.test"}})).statusCode,403,path);
-  }
-  assert.deepEqual(s.calls,[]);
-  for(const [path,form] of writes.slice(0,-1)){
+    assert.deepEqual(s.calls,[]);
     const r=await s.send("POST",path,{cookie,form:{...form,csrf}});
     assert.equal(r.statusCode,303,path);
-    assert.deepEqual(s.calls.at(-1).fields,form);
+    if(path!=="/logout")assert.deepEqual(s.calls.at(-1).fields,form);
   }
 });
 test("logout and timed expiration terminate live responses; automatic list/SSE do not renew idle",async t=>{

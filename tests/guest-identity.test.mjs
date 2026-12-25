@@ -243,3 +243,61 @@ test("production gateway route retains unconditional outer 503 gate and denies f
   const adminClient=createCoreClient({...config,service:"admin",endpoint:paths.admin});
   await assert.rejects(adminClient.callCore("/requests","GET",undefined,{hash:"a".repeat(64),eventId:randomUUID()}),e=>e.status===403);
 });
+
+test("F11 synthetic workload: 200 same-NAT profiles, real SQLite and Core scope, DJ actions, 300 streams and recovery", {timeout:25_000}, async t=>{
+  const {setTimeout:sleep}=await import("node:timers/promises");
+  const {performance}=await import("node:perf_hooks");
+  const s=setup(t),id=await s.start("Synthetic F11 workload");
+  const before=process.memoryUsage(),cpu=process.cpuUsage(),started=performance.now(),latencies=[];
+  const streams=[];
+  t.after(()=>streams.forEach(res=>res.destroy()));
+  async function timed(work){const at=performance.now();const result=await work();latencies.push(performance.now()-at);return result;}
+  async function wave(n,concurrency,work){
+    const results=[];
+    for(let i=0;i<n;i+=concurrency)results.push(...await Promise.all(
+      Array.from({length:Math.min(concurrency,n-i)},(_,k)=>work(i+k))));
+    return results;
+  }
+  const pages=await wave(200,40,()=>timed(()=>s.send("GET","/wunsch")));
+  assert.ok(pages.every(r=>r.statusCode===200));
+  const cookies=pages.map(pick);assert.equal(new Set(cookies).size,200);
+  await sleep(2200);
+  streams.push(...await wave(200,40,i=>s.send("GET","/wunsch/aktuell",{cookie:cookies[i]})));
+  assert.ok(streams.every(r=>r.statusCode===200));
+  const dj=await s.invoke(s.admin,"/events");assert.equal(dj.statusCode,200);t.after(()=>dj.destroy());
+  assert.equal(streams.length,200);
+  await sleep(2200);
+  const responses=await wave(200,32,i=>timed(()=>s.send("POST","/wunsch",{cookie:cookies[i],form:wish(id,"Synthetic F11 "+(i%190))})));
+  assert.equal(responses.filter(r=>r.statusCode===303).length,190);
+  assert.equal(responses.filter(r=>r.statusCode===422).length,10);
+  const djState=JSON.parse((await timed(()=>s.invoke(s.admin,"/requests"))).body);
+  assert.equal(djState.open.length,190);
+  assert.equal(new Set(djState.open.map(r=>r.title)).size,190);
+  const first=djState.open.find(x=>x.title==="Synthetic F11 0");
+  assert.ok(first);assert.equal((await timed(()=>s.invoke(s.admin,`/requests/${first.id}/reserved`,"POST",new URLSearchParams({eventId:id})))).statusCode,204);
+  assert.ok(dj.frames.length>=191);
+  const accepted=0,duplicate=199;
+  assert.equal(s.frame(streams[accepted]).wishes.length,1);
+  assert.equal(s.frame(streams[accepted]).wishes[0].status,"reserved");
+  assert.equal(s.frame(streams[duplicate]).wishes.length,0);
+  await sleep(1500);
+  streams.push(...await wave(100,25,()=>s.send("GET","/wunsch/aktuell",{cookie:cookie(id)})));
+  assert.ok(streams.every(r=>r.statusCode===200));assert.equal(streams.length,300);
+  const overload=await s.send("GET","/wunsch/aktuell",{cookie:cookie(id)});
+  assert.equal(overload.statusCode,429);assert.equal(overload.headers["retry-after"],"15");
+  streams[0].destroy();const recovered=await s.send("GET","/wunsch/aktuell",{cookie:cookies[0]});
+  assert.equal(recovered.statusCode,200);streams.push(recovered);
+  assert.equal(s.frame(recovered).wishes[0].status,"reserved");
+  assert.equal((await s.invoke(s.admin,"/requests")).statusCode,200);
+  for(const res of streams)res.destroy();
+  await sleep(1000);
+  const reconnect=await wave(100,25,i=>s.send("GET","/wunsch/aktuell",{cookie:cookies[i]}));
+  assert.ok(reconnect.every(r=>r.statusCode===200));reconnect.forEach(r=>r.destroy());
+  const after=process.memoryUsage(),elapsed=performance.now()-started,used=process.cpuUsage(cpu);
+  latencies.sort((a,b)=>a-b);
+  const p95=latencies[Math.ceil(latencies.length*.95)-1];assert.ok(p95<1000);
+  t.diagnostic(JSON.stringify({kind:"in-process synthetic; no network or container claims",profiles:200,streams:300,
+    accepted:190,duplicate:10,overload:429,reconnect:100,p95Ms:Math.round(p95*100)/100,
+    elapsedMs:Math.round(elapsed),rssBefore:before.rss,rssAfter:after.rss,heapBefore:before.heapUsed,heapAfter:after.heapUsed,
+    cpuUserUs:used.user,cpuSystemUs:used.system}));
+});

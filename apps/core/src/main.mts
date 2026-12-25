@@ -1,3 +1,4 @@
+import { TransportBudget } from "../../shared/transport-budget.mjs";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmdirSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -58,11 +59,12 @@ process.once("SIGTERM", () => { void stop(); });
 async function listen(endpoint: string, scope: Scope) {
   if (stopping) throw new Error("stopping");
   const handler = coreHandler(portal, scope, () => ready && !stopping);
-  const server = createServer({ headersTimeout: 10000, requestTimeout: 15000, maxHeaderSize: 16384 }, (req, res) => {
+  const server = createServer({ headersTimeout: 10000, requestTimeout: 15000, maxHeaderSize: 16384, keepAliveTimeout: 5000, connectionsCheckingInterval:1000 }, (req, res) => {
     const active = handler(req, res);
     pending.add(active);
     void active.finally(() => pending.delete(active)).catch(() => { res.destroy(); });
   });
+  if(scope!=="local")new TransportBudget(scope==="guest"?512:48).attach(server);
   servers.push(server);
   await new Promise<void>((resolve, reject) => {
     const failed = (error: Error) => { server.removeListener("close", closed); reject(error); };

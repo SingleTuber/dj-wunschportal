@@ -1,3 +1,5 @@
+import { TransportBudget } from "./transport-budget.mjs";
+import { TrafficBudget, trafficPolicies } from "./traffic-budget.mjs";
 import { fail, checkLocalRequest, reply, HttpError } from "./portal-http.mjs";
 import { checkProductionRequest } from "./request-guard.mjs";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
@@ -24,7 +26,7 @@ function listen(server: Server, port: number, host: string, ipv6Only = false) {
 }
 function createHttp(handler: (req: IncomingMessage, res: ServerResponse) => void) {
   return createServer({ headersTimeout: 10000, requestTimeout: 15000,
-    maxHeaderSize: 16384, keepAliveTimeout: 5000 }, handler);
+    maxHeaderSize: 16384, keepAliveTimeout: 5000, connectionsCheckingInterval: 1000 }, handler);
 }
 export function webHandler(config: WebConfig, route: PortalRoute, ready: ReadyProbe, started: () => boolean) {
   return async (req: IncomingMessage, res: ServerResponse) => {
@@ -71,20 +73,25 @@ export async function startHealthServer(config: WebConfig, route: PortalRoute, r
   process.once("SIGINT", close);
   try {
     if (config.mode === "production") {
+      const healthBudget=new TrafficBudget(trafficPolicies.health);
+      const webTransport=new TransportBudget(config.service==="gateway"?560:64);
       const health = createHttp((req, res) => {
+        void healthBudget.run(res,{stream:false,post:false},async()=>{
         if (req.method === "GET" && req.url === "/health/live") return sendHealth(res, config.service);
         if (req.method === "GET" && req.url === "/health/ready") {
-          void ready().then(value => sendHealth(res, config.service, value)).catch(e => fail(res, e));
-          return;
+          return sendHealth(res,config.service,await ready());
         }
         reply(res, 404, "Nicht gefunden.");
+        }).catch(e=>fail(res,e));
       });
+      new TransportBudget(12).attach(health);
       servers.push(health);
       await listen(health, config.healthPort, "127.0.0.1");
       health.on("error", fatal);
       for (const address of config.bindAddresses) {
         if (stopping) throw new Error("stopping");
         const server = createHttp((req, res) => { void handler(req, res).catch(e => fail(res, e)); });
+        webTransport.attach(server);
         servers.push(server);
         await listen(server, config.port, address, isIP(address) === 6);
         server.on("error", fatal);

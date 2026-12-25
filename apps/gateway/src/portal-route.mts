@@ -1,6 +1,7 @@
 import { createCoreClient } from "../../shared/core-client.mjs";
 import type { WebConfig } from "../../shared/runtime-config.mjs";
 import { checkProductionRequest } from "../../shared/request-guard.mjs";
+import { TrafficBudget, trafficPolicies, type TrafficLease } from "../../shared/traffic-budget.mjs";
 import { isEventId } from "../../shared/guest-identity.mjs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { escapeHtml, page } from "../../shared/page.mjs";
@@ -31,9 +32,9 @@ function guest(state: Intake, form = new URLSearchParams(), error = "", newGuest
 
 export function createGatewayPortal(config: WebConfig, { callCore, relayEvents }: Pick<ReturnType<typeof createCoreClient>, "callCore" | "relayEvents">) {
   if (config.service !== "gateway") throw new Error("Gateway security configuration required.");
-  return async (req: IncomingMessage, res: ServerResponse) => {
+  const budget = new TrafficBudget(trafficPolicies.gateway);
+  const dispatch = async (req: IncomingMessage, res: ServerResponse, lease?: TrafficLease) => {
   const production = config.mode === "production";
-  if (production) checkProductionRequest(req, config);
   if (req.method === "GET" && (req.url === "/" || req.url === "/tisch/1")) {
     return redirect(res, "/wunsch");
   }
@@ -41,11 +42,12 @@ export function createGatewayPortal(config: WebConfig, { callCore, relayEvents }
     return redirect(res, "/wunsch/bestaetigt");
   }
   if (req.method === "GET" && req.url === "/annahme.js") return reply(res, 200, submissionScript, "text/javascript");
-  if (req.method === "GET" && req.url === "/annahme/status") return relayEvents(res, "/submissions/events");
+  const publicStream = req.method === "GET" && req.url === "/annahme/status";
+  if (publicStream && !production) return relayEvents(res, "/submissions/events");
   const isPage = req.method === "GET" && (req.url === "/wunsch" || req.url === "/wunsch/bestaetigt");
   const isStream = req.method === "GET" && req.url === "/wunsch/aktuell";
   const isPost = req.method === "POST" && (req.url === "/wunsch" || req.url === "/tisch/1");
-  if (!isPage && !isStream && !isPost) return reply(res, 404, "Nicht gefunden.");
+  if (!isPage && !isStream && !isPost && !publicStream) return reply(res, 404, "Nicht gefunden.");
   let visitor: ReturnType<typeof readGuest>;
   try { visitor = readGuest(req, config.mode); }
   catch (error) {
@@ -53,6 +55,8 @@ export function createGatewayPortal(config: WebConfig, { callCore, relayEvents }
     setGuest(res, config.mode);
     throw error;
   }
+  if (visitor && (isStream || isPost || publicStream)) lease?.guestIdentity(visitor.hash);
+  if (publicStream) return relayEvents(res, "/submissions/events");
   // Only the hash/event pair leaves the Gateway. The bearer itself is never given to IPC.
   const owner = visitor ? { hash:visitor.hash, eventId:visitor.eventId } : undefined;
   if (req.method === "GET" && req.url === "/wunsch/aktuell") {
@@ -102,7 +106,8 @@ export function createGatewayPortal(config: WebConfig, { callCore, relayEvents }
           <p>Das Formular gehört zu keiner aktiven Veranstaltung mehr.</p>
           <a class="action" href="/wunsch">Gastseite neu öffnen</a></section>`), "text/html");
       }
-      if (error.status === 429 && state.restriction && "waitSeconds" in state.restriction) {
+      if (error.status === 429 && error.retryAfter !== undefined) res.setHeader("Retry-After",String(error.retryAfter));
+      else if (error.status === 429 && state.restriction && "waitSeconds" in state.restriction) {
         res.setHeader("Retry-After", String(state.restriction.waitSeconds));
       }
       const paused = error.status === 409;
@@ -112,5 +117,11 @@ export function createGatewayPortal(config: WebConfig, { callCore, relayEvents }
     return redirect(res, "/wunsch/bestaetigt");
   }
   reply(res, 404, "Nicht gefunden.");
+  };
+  return async (req: IncomingMessage, res: ServerResponse) => {
+    if(config.mode==="local")return dispatch(req,res);
+    const source=checkProductionRequest(req,config);
+    const stream=req.method==="GET"&&(req.url==="/wunsch/aktuell"||req.url==="/annahme/status");
+    return budget.run(res,{stream,post:req.method==="POST",source},lease=>dispatch(req,res,lease));
   };
 }

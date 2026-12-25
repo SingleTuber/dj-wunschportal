@@ -1,4 +1,5 @@
 import test from "node:test";
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { parseWebConfig, loadCoreConfig, modeOf, paths, normalizeIP, canonicalOrigin } from "../dist/shared/runtime-config.mjs";
@@ -126,9 +127,9 @@ test("Methoden-/Routenmatrix: Fremd-Scope und mehrdeutige Pfade Default-Deny", (
 });
 
 function response() {
-  return { statusCode:0, body:"", headersSent:false, destroyed:false,writableEnded:false,
+  return Object.assign(new EventEmitter(),{ statusCode:0, body:"", headersSent:false, destroyed:false,writableEnded:false,
     writeHead(status){this.statusCode=status;this.headersSent=true;return this;},
-    end(body=""){this.body=body;this.writableEnded=true;return this;} };
+    end(body=""){this.body=body;this.writableEnded=true;this.emit("finish");return this;} });
 }
 test("Core-Guard greift vor dem Dispatcher; Readiness und Liveness bleiben getrennt",async()=>{
   let called=0, usable=true;

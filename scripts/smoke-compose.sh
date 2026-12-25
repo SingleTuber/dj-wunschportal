@@ -212,6 +212,22 @@ assert.equal(status,201);
 JS
 # Real Gateway guest identity + scoped Core IPC in disposable synthetic CI only.
 "${compose[@]}" exec -T gateway node --input-type=module - < scripts/check-guest-identity-native.mjs
+# F11: run guest load concurrently with authenticated DJ action on the separate admin scope.
+# Output contains only synthetic aggregate status/metrics, never proof/cookies/password.
+"${compose[@]}" exec -T gateway node --input-type=module - < scripts/check-f11-guest-native.mjs > "$root/f11-load.log" 2>&1 &
+f11_pid=$!
+for ((i=0;i<45;i++)); do
+  if grep -q '^MWP_NATIVE_F11_DJ_WINDOW=OPEN$' "$root/f11-load.log"; then break; fi
+  if ! kill -0 "$f11_pid" 2>/dev/null; then break; fi
+  sleep 1
+done
+if ! grep -q '^MWP_NATIVE_F11_DJ_WINDOW=OPEN$' "$root/f11-load.log"; then
+  cat "$root/f11-load.log"; exit 1
+fi
+if ! "${compose[@]}" exec -T admin node --input-type=module -e "$(cat scripts/check-f11-dj-native.mjs)" < "$root/synthetic-password"; then cat "$root/f11-load.log"; exit 1; fi
+if ! wait "$f11_pid"; then cat "$root/f11-load.log"; exit 1; fi
+cat "$root/f11-load.log"
+grep -q '^MWP_NATIVE_F11_GUEST_LOAD=PASS$' "$root/f11-load.log"
 # Abrupt Core exit/recreation must recover the socket and SQLite without deleting the data directory.
 "${compose[@]}" kill -s SIGKILL core
 "${compose[@]}" up -d --no-deps core

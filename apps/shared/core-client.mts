@@ -1,26 +1,31 @@
 import { request, type IncomingMessage, type ServerResponse } from "node:http";
 import { HttpError } from "./portal-http.mjs";
 import { coreRouteAllowed, type Scope } from "./core-policy.mjs";
+import { isGuestOwner, type GuestOwner } from "./guest-identity.mjs";
 import type { WebConfig } from "./runtime-config.mjs";
 
 export function createCoreClient(config: WebConfig) {
   const scope: Scope = config.mode === "local" ? "local" : config.service === "gateway" ? "guest" : "admin";
-  function endpoint(path: string, method: string, guestHash?: string) {
-    if (!coreRouteAllowed(scope, method, path) || (scope === "admin" && guestHash !== undefined)) {
+  function endpoint(path: string, method: string, owner?: GuestOwner) {
+    if (!coreRouteAllowed(scope, method, path) || (scope === "admin" && owner !== undefined)) {
       throw new HttpError(403, "IPC-Zugriff nicht freigegeben.");
+    }
+    if (owner !== undefined && !isGuestOwner(owner)) throw new HttpError(400, "Ungültige IPC-Anfrage.");
+    if (scope === "guest" && ((method === "POST" && !owner) || (path.startsWith("/health/") && owner))) {
+      throw new HttpError(400, "Ungültige IPC-Anfrage.");
     }
     if (!config.endpoint) throw new HttpError(503, "Der Core ist gerade nicht erreichbar.");
     return config.endpoint;
   }
-  async function callCore(path: string, method = "GET", form?: URLSearchParams, guestHash?: string, deadline = 6000) {
-    const socketPath = endpoint(path, method, guestHash);
+  async function callCore(path: string, method = "GET", form?: URLSearchParams, owner?: GuestOwner, deadline = 6000) {
+    const socketPath = endpoint(path, method, owner);
     const body = form?.toString();
     try {
       const response = await new Promise<IncomingMessage>((resolve, reject) => {
         const req = request({ socketPath, path, method, agent: false, signal: AbortSignal.timeout(deadline),
           headers: {
             ...(body === undefined ? {} : { "content-type": "application/x-www-form-urlencoded" }),
-            ...(guestHash ? { "x-guest-hash": guestHash } : {})
+            ...(owner ? { "x-guest-hash": owner.hash, "x-guest-event-id": owner.eventId } : {})
           }
         }, resolve);
         req.on("error", reject);
@@ -48,11 +53,11 @@ export function createCoreClient(config: WebConfig) {
     }
   }
 
-  function relayEvents(res: ServerResponse, path: "/events" | "/submissions/events" = "/events", guestHash?: string) {
-    const socketPath = endpoint(path, "GET", guestHash);
+  function relayEvents(res: ServerResponse, path: "/events" | "/submissions/events" = "/events", owner?: GuestOwner) {
+    const socketPath = endpoint(path, "GET", owner);
     let stream: IncomingMessage | undefined;
     const req = request({ socketPath, path, agent: false,
-      headers: guestHash ? { "x-guest-hash": guestHash } : {}
+      headers: owner ? { "x-guest-hash": owner.hash, "x-guest-event-id": owner.eventId } : {}
     }, response => {
       clearTimeout(connectTimeout);
       stream = response;

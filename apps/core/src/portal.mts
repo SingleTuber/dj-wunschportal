@@ -1,3 +1,4 @@
+import { isEventId, isGuestHash } from "../../shared/guest-identity.mjs";
 import { DatabaseSync } from "node:sqlite";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { mkdirSync } from "node:fs";
@@ -57,10 +58,12 @@ export function openPortal(productionPath?: string) {
     } catch (error) { recordDatabaseError(error); return false; }
   }
   const listeners = new Set<ServerResponse>();
-  const guestListeners = new Map<ServerResponse, string | undefined>();
+  type Owner = { hash: string; eventId?: string };
+  const guestListeners = new Map<ServerResponse, Owner | undefined>();
 
-  function submissionState(guestHash?: string) {
+  function submissionState(owner?: Owner) {
     const event = events.current();
+    const guestHash = owner && (owner.eventId === undefined || owner.eventId === event?.id) ? owner.hash : undefined;
     return JSON.stringify({
       eventId: event?.id ?? "", paused: event ? store.isPaused(event.id) : false,
       restriction: guestHash && event ? store.restriction(event.id, guestHash) : undefined,
@@ -70,7 +73,7 @@ export function openPortal(productionPath?: string) {
   function notify(intakeChanged = false, guestHash?: string) {
     for (const listener of listeners) listener.write("data: changed\n\n");
     for (const [listener, owner] of guestListeners) {
-      if (intakeChanged || (guestHash && guestHash === owner)) {
+      if (intakeChanged || (guestHash && guestHash === owner?.hash)) {
         listener.write("data: " + submissionState(owner) + "\n\n");
       }
     }
@@ -99,9 +102,13 @@ export function openPortal(productionPath?: string) {
     },
     async route(req: IncomingMessage, res: ServerResponse) {
       const hash = req.headers["x-guest-hash"];
-      const guestHash = typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash) ? hash : undefined;
+      const guestHash = isGuestHash(hash) ? hash : undefined;
+      const guestEvent = req.headers["x-guest-event-id"];
+      // The production IPC policy requires a validated pair. Hash-only requests are legacy local-only.
+      if (guestEvent !== undefined && (!isEventId(guestEvent) || !guestHash)) throw new HttpError(400, "Ungültige Gastkennung.");
+      const owner: Owner | undefined = guestHash ? { hash:guestHash, eventId:guestEvent } : undefined;
       if (req.method === "GET" && req.url === "/submissions") {
-        return reply(res, 200, submissionState(guestHash), "application/json");
+        return reply(res, 200, submissionState(owner), "application/json");
       }
       if (req.method === "POST" && req.url === "/event/start") {
         const form = await readForm(req);
@@ -158,6 +165,7 @@ export function openPortal(productionPath?: string) {
         const fields = songFields(form);
         const eventId = form.get("eventId") ?? "";
         if (!guestHash) throw new HttpError(400, "Die Gastkennung fehlt.");
+        if (guestEvent !== undefined && (form.getAll("eventId").length !== 1 || guestEvent !== eventId)) throw stale();
         const result = events.withActive(eventId, () => store.add({ ...fields, eventId, guestHash }));
         if (result === undefined) throw stale();
         if (result === null) throw new HttpError(409, "Die Wunschannahme ist pausiert.");
@@ -179,8 +187,8 @@ export function openPortal(productionPath?: string) {
         if (ending) throw new HttpError(503, "Der Core wird beendet.");
         const guest = req.url === "/submissions/events";
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-        res.write("data: " + (guest ? submissionState(guestHash) : "ready") + "\n\n");
-        if (guest) guestListeners.set(res, guestHash);
+        res.write("data: " + (guest ? submissionState(owner) : "ready") + "\n\n");
+        if (guest) guestListeners.set(res, owner);
         else listeners.add(res);
         res.once("close", () => guest ? guestListeners.delete(res) : listeners.delete(res));
         return;

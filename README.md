@@ -118,3 +118,24 @@ unsichtbar bleiben. Die Wirkung setzt deshalb eine explizit freigegebene kontrol
 Neuerstellung von Admin (Recreate, nicht lediglich Restart) voraus; alle alten
 In-Memory-Sitzungen verfallen. Keine automatische Provisionierung, kein Recreate,
 kein Login auf dem Zielserver aus diesem Entwicklungsstand.
+
+### DEPLOY-01.03C: Gastidentität (lokaler Implementierungsstand)
+
+Die produktive Gaststrecke verwendet ausschließlich den hostgebundenen Cookie
+`__Host-mwp_guest` mit `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/` und
+einer browserseitigen Lebensdauer von 24 Stunden ab Ausstellung. Der lokale
+Vorschaumodus verwendet weiterhin den getrennten Cookie `mwp_guest`.
+Bei einer neuen Veranstaltung wird eine neue zufällige Gastkennung ausgestellt;
+eine gültige bestehende Produktionskennung wird bei normalen GET/POST-Antworten
+nicht erneut gesetzt. Mehrdeutige oder ungültige Cookies werden abgewiesen.
+Im produktiven Gast-IPC sind Hash und zugehörige Event-ID gemeinsam erforderlich,
+soweit eine persönliche Identität übermittelt wird. Alte Streams erhalten nach
+Eventwechsel keine persönlichen Daten des neuen Events; der öffentliche Stream
+enthält keine Gastidentität. Andere Tabs synchronisieren sich ohne Kennung und
+verbergen alte persönliche Daten bis zum neuen Snapshot.
+
+Die Gastkennung ist eine Browserkennung, kein Benutzerkonto. Löschen oder Kopieren
+von Cookies kann Browserlimits beeinflussen. Die 24 Stunden sind keine serverseitige
+Sitzungsablaufgarantie; der ergänzende Überlastschutz bleibt F11 vorbehalten.
+Der isolierte native Gasttest in `scripts/smoke-compose.sh` verwendet ausschließlich
+synthetische Daten. Der feste HTTP-503-Release-Gate bleibt unverändert aktiv.

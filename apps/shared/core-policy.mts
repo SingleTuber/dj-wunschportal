@@ -1,5 +1,6 @@
 import { HttpError } from "./portal-http.mjs";
 import { headerValues } from "./request-guard.mjs";
+import { isEventId, isGuestHash } from "./guest-identity.mjs";
 import type { IncomingMessage } from "node:http";
 
 export type Scope = "local" | "guest" | "admin";
@@ -22,8 +23,12 @@ export function enforceCorePolicy(scope: Scope, req: IncomingMessage) {
   if (!coreRouteAllowed(scope, req.method, req.url)) throw new HttpError(403, "IPC-Zugriff nicht freigegeben.");
   if (scope === "local") return;
   const hashes = headerValues(req.rawHeaders, "x-guest-hash");
-  if ((scope === "admin" && hashes.length) || hashes.length > 1 ||
-      (hashes.length === 1 && !/^[a-f0-9]{64}$/.test(hashes[0]))) {
+  const events = headerValues(req.rawHeaders, "x-guest-event-id");
+  const identityForbidden = scope === "admin" || health.has(req.url ?? "");
+  if ((identityForbidden && (hashes.length || events.length)) ||
+      hashes.length !== events.length || hashes.length > 1 ||
+      (hashes.length === 1 && (!isGuestHash(hashes[0]) || !isEventId(events[0]))) ||
+      (scope === "guest" && req.method === "POST" && hashes.length !== 1)) {
     throw new HttpError(400, "Ungültige IPC-Anfrage.");
   }
 }

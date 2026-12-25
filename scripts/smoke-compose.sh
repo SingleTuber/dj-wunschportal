@@ -210,6 +210,8 @@ const status=await new Promise((resolve,reject)=>{
 });
 assert.equal(status,201);
 JS
+# Real Gateway guest identity + scoped Core IPC in disposable synthetic CI only.
+"${compose[@]}" exec -T gateway node --input-type=module - < scripts/check-guest-identity-native.mjs
 # Abrupt Core exit/recreation must recover the socket and SQLite without deleting the data directory.
 "${compose[@]}" kill -s SIGKILL core
 "${compose[@]}" up -d --no-deps core

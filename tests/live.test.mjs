@@ -182,6 +182,8 @@ test("Zweiter Erstaufruf wechselt den Gaststream ohne Kennung oder Entwurf zu ü
   assert.equal(old.readyState, 2);
   assert.equal(first.sources.length, 2);
   assert.equal(second.sources.length, 1);
+  assert.equal(first.document.querySelector("#mine").hidden, true);
+  assert.equal(first.button.disabled, true);
   first.sources[1].send('{"eventId":"abc","paused":false,"restriction":{"full":true}}');
   old.onmessage({ data: '{"eventId":"abc","paused":false}' });
   assert.equal(first.button.disabled, true);

@@ -24,7 +24,7 @@ export function checkProductionRequest(req: IncomingMessage, config: ProductionW
   // Caddy must replace this field with the direct client peer. It is not an identity credential.
   const clients = headerValues(req.rawHeaders, "x-mwp-client-ip");
   const client = clients.length === 1 && normalizeIP(clients[0]);
-  if (!client || headerValues(req.rawHeaders, "x-guest-hash").length) denied();
+  if (!client || headerValues(req.rawHeaders, "x-guest-hash").length || headerValues(req.rawHeaders, "x-guest-event-id").length) denied();
   const origins = headerValues(req.rawHeaders, "origin");
   if (origins.length > 1 || (origins.length === 1 && origins[0] !== config.origin) ||
       (req.method === "POST" && origins.length !== 1)) denied();

@@ -3,6 +3,10 @@ import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Restriction } from "../../shared/limits.mjs";
 import { escapeHtml } from "../../shared/page.mjs";
+import { HttpError } from "../../shared/portal-http.mjs";
+import { headerValues } from "../../shared/request-guard.mjs";
+import type { Mode } from "../../shared/runtime-config.mjs";
+import { isEventId, type GuestOwner } from "../../shared/guest-identity.mjs";
 
 const messages = {
   received: ["Eingegangen", "Dein Musikwunsch ist beim DJ angekommen."],
@@ -14,25 +18,48 @@ const messages = {
 interface Wish { title: string; artist: string; status: keyof typeof messages }
 export interface Intake { eventId: string; paused: boolean; restriction?: Restriction; wishes?: Wish[] }
 
-const attributes = "Path=/wunsch; HttpOnly; SameSite=Lax";
+const cookiePolicy = {
+  local: {name:"mwp_guest", attributes:"Path=/wunsch; HttpOnly; SameSite=Lax"},
+  production: {name:"__Host-mwp_guest", attributes:"Path=/; Secure; HttpOnly; SameSite=Lax"}
+} as const;
+type GuestIdentity = GuestOwner & Readonly<{ value: string }>;
 
-function identity(value: string) {
-  return { value, hash: createHash("sha256").update(value).digest("hex") };
+function identity(value: string): GuestIdentity | undefined {
+  const match = /^([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/.exec(value);
+  if (!match || !isEventId(match[1])) return undefined;
+  const nonce = Buffer.from(match[2], "base64url");
+  if (nonce.length !== 32 || nonce.toString("base64url") !== match[2]) return undefined;
+  return Object.freeze({ value, eventId:match[1], hash:createHash("sha256").update(value, "ascii").digest("hex") });
+}
+export function readGuest(req: IncomingMessage, mode: Mode): GuestIdentity | undefined {
+  const {name} = cookiePolicy[mode];
+  const values: string[] = [];
+  for (const header of headerValues(req.rawHeaders, "cookie")) {
+    for (const part of header.split(";")) {
+      const field = part.trim(), eq = field.indexOf("=");
+      if ((eq < 0 ? field : field.slice(0, eq).trim()) === name) {
+        values.push(eq >= 0 && field.slice(0, eq) === name ? field.slice(eq + 1) : "");
+      }
+    }
+  }
+  if (!values.length) return undefined;
+  const parsed = values.length === 1 ? identity(values[0]) : undefined;
+  if (!parsed) throw new HttpError(400, "Ungültige Gastkennung. Bitte öffne die Gastseite erneut.");
+  return parsed;
 }
 
-export function readGuest(req: IncomingMessage) {
-  const match = /(?:^|;\s*)mwp_guest=([a-f0-9-]{36}\.[A-Za-z0-9_-]{43})(?:;|$)/.exec(req.headers.cookie ?? "");
-  return match ? identity(match[1]) : undefined;
-}
-
-export function forEvent(guest: ReturnType<typeof readGuest>, eventId: string) {
-  if (guest?.value.startsWith(eventId + ".")) return guest;
-  return identity(eventId + "." + randomBytes(32).toString("base64url"));
+export function forEvent(guest: GuestIdentity | undefined, eventId: string): GuestIdentity {
+  if (!isEventId(eventId)) throw new HttpError(503, "Veranstaltung gerade nicht verfügbar.");
+  if (guest?.eventId === eventId) return guest;
+  return identity(eventId + "." + randomBytes(32).toString("base64url"))!;
 }
 
 // Only called with the current event from the core or after a successful submission.
-export function setGuest(res: ServerResponse, guest?: ReturnType<typeof identity>) {
-  res.setHeader("Set-Cookie", "mwp_guest=" + (guest?.value ?? "") + "; " + attributes +
+// Use mode only, never HTTP transport or forwarding headers, to select cookie security.
+export function setGuest(res: ServerResponse, mode: Mode, guest?: GuestIdentity) {
+  const policy = cookiePolicy[mode];
+  if (guest && !identity(guest.value)) throw new HttpError(503, "Gastkennung gerade nicht verfügbar.");
+  res.setHeader("Set-Cookie", policy.name + "=" + (guest?.value ?? "") + "; " + policy.attributes +
     "; Max-Age=" + (guest ? 86400 : 0));
 }
 
@@ -92,7 +119,8 @@ let previous;
 const reconnectGuest = follow("/wunsch/aktuell", (event, events) => {
   const { eventId, paused, restriction, wishes = [] } = JSON.parse(event.data);
   if (eventId !== currentId) {
-    events.close();
+    reconnectGuest.stop();
+    clearTimeout(timer);
     mine?.remove();
     location.replace("/wunsch");
     return;
@@ -124,20 +152,30 @@ const reconnectGuest = follow("/wunsch/aktuell", (event, events) => {
 // A second first visit can replace the HttpOnly cookie after our stream opened.
 // Never share identifiers or wishes. The server reads the current cookie on connect.
 if (mine) {
+  function resyncPersonal() {
+    // A cookie may have changed in another tab. Hide and discard the old private view
+    // before reconnecting, even if the request fails; never touch the unsent draft.
+    mine.hidden = true;
+    mine.querySelector("ul").replaceChildren();
+    previous = undefined;
+    clearTimeout(timer);
+    if (form) form.querySelector("button").disabled = true;
+    reconnectGuest();
+  }
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") reconnectGuest();
+    if (document.visibilityState === "visible") resyncPersonal();
   });
   window.addEventListener("pageshow", event => {
-    if (event.persisted) reconnectGuest();
+    if (event.persisted) resyncPersonal();
   });
   try {
     const channel = new BroadcastChannel("mwp-guest");
     channel.onmessage = event => {
-      if (event.data === "refresh") reconnectGuest();
+      if (event.data === "refresh") resyncPersonal();
     };
     if (mine.dataset.newGuest !== undefined) channel.postMessage("refresh");
   } catch {
     // Browsers without cross-tab messaging can still resync on return.
-    window.addEventListener("focus", reconnectGuest);
+    window.addEventListener("focus", resyncPersonal);
   }
 }`;

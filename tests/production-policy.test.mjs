@@ -118,7 +118,7 @@ test("Methoden-/Routenmatrix: Fremd-Scope und mehrdeutige Pfade Default-Deny", (
     assert.equal(coreRouteAllowed(scope,"GET","/health/live"),true);
     assert.equal(coreRouteAllowed(scope,"GET","/health/ready"),true);
   }
-  const guestReq = { method:"GET", url:"/submissions", rawHeaders:["X-Guest-Hash","a".repeat(64)] };
+  const guestReq = { method:"GET", url:"/submissions", rawHeaders:["X-Guest-Hash","a".repeat(64),"X-Guest-Event-Id","00000000-0000-4000-8000-000000000001"] };
   assert.doesNotThrow(()=>enforceCorePolicy("guest",guestReq));
   assert.throws(()=>enforceCorePolicy("guest",{...guestReq,rawHeaders:[...guestReq.rawHeaders,"x-guest-hash","b".repeat(64)]}));
   assert.throws(()=>enforceCorePolicy("guest",{...guestReq,rawHeaders:["x-guest-hash","garbage"]}));

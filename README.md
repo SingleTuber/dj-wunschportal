@@ -77,12 +77,22 @@ auf dem Zielhost noch die tatsächliche Containerinspektion und gibt keine Start
 Die konkrete Host-Provisionierung, Caddy-/DNS-/TLS-Einrichtung und Boot-/Firewall-Prüfung
 bleiben separat. Kein Produktivbetrieb aus diesem Zwischenstand.
 
-`scripts/smoke-compose.sh` ist ein noch nicht nativ ausgeführter Testentwurf für einen
+`scripts/smoke-compose.sh` ist ein nativer Integrationstest für einen
 ausdrücklich freigegebenen, wegwerfbaren, Docker-fähigen Linux-CI-Runner mit leerem
 Docker-Daemon, Build und lokalem Docker-Kontext. Er verweigert ohne explizites CI-Opt-in
 und root, verwendet nur synthetische Netze/Pfade und entfernt ausschließlich sein
 eigenes Compose-Projekt und Testverzeichnis. Niemals auf dem Produktivserver ausführen.
-Die vollständige Compose-/Proxy-, Netzwerk-, Image- und Windows-Abnahme bleibt offen.
+Die vollständige Abnahme des jeweils aktuellen Commits bleibt CI- und reviewpflichtig.
+
+CI trennt die Laufzeitprüfung (`native-compose`) und die Sicherheitsbewertung
+(`image-security`). Der physische Scan findet weiterhin auf dem Compose-Runner
+statt: Alle drei bereits gebauten, identitätsgebundenen lokalen Images werden
+geprüft, ohne Upload oder Neubau auf einem anderen Runner. Der nachgelagerte
+Sicherheitsjob wertet ausschließlich den expliziten PASS für denselben Commit aus;
+fehlende, fehlgeschlagene oder abweichende Ergebnisse blockieren ihn. Beide Jobs
+und die Regressionstests müssen erfolgreich sein; kein Job allein ist eine
+Produktivfreigabe. Die Prozesserkennung prüft den direkten Node-Kindprozess von
+PID 1 mit exakter Argumentliste und Dienst-UID, nicht den Docker-Init-Wrapper.
 
 ### Build- und Runtime-Toolchain (DEPLOY-01.02B)
 

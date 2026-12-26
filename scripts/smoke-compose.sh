@@ -102,7 +102,8 @@ echo "MWP_CONTAINER_INSPECT=PASS"
 # Check the actual running image's version, build-tool absence and Debian security updates.
 # Use the container's own package metadata (not the host); never remove scan metadata.
 for svc in core gateway admin; do
-  "${compose[@]}" exec -T "$svc" node --input-type=module - "$svc" <<'JS'
+  # Stream the same tested selector into the probe without copying test code into images.
+  { cat scripts/service-process.mjs; cat <<'JS'
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {spawnSync} from "node:child_process";
@@ -110,11 +111,10 @@ import {DatabaseSync} from "node:sqlite";
 const service=process.argv[2];
 const limits=fs.readFileSync("/proc/1/limits","utf8");
 assert.match(limits,/^Max open files\s+4096\s+4096\s+/m);
-const servicePids=fs.readdirSync("/proc").filter(p=>/^\d+$/.test(p)&&p!==String(process.pid)).filter(p=>{
-  try{return fs.readFileSync("/proc/"+p+"/cmdline","utf8").includes("dist/"+service+"/src/main.mjs");}catch{return false;}
-});
-assert.equal(servicePids.length,1,"service process not identified");
-const proc="/proc/"+servicePids[0];
+assert.equal(process.getuid(),({core:10001,gateway:10002,admin:10003})[service]);
+const servicePid=findServiceProcess(fs,service,process.pid);
+const proc="/proc/"+servicePid;
+console.log("MWP_SERVICE_PROCESS_"+service+"=PASS");
 assert.match(fs.readFileSync(proc+"/limits","utf8"),/^Max open files\s+4096\s+4096\s+/m);
 const procStatus=fs.readFileSync(proc+"/status","utf8");
 console.log("MWP_SERVICE_BASELINE_"+service+"="+JSON.stringify({fd:fs.readdirSync(proc+"/fd").length,rss:procStatus.match(/^VmRSS:\s+(\d+)/m)?.[1],threads:procStatus.match(/^Threads:\s+(\d+)/m)?.[1]}));
@@ -149,6 +149,7 @@ if(service==="core"){
 }
 console.log("MWP_RUNTIME_MINIMAL_"+service+"=PASS");
 JS
+  } | "${compose[@]}" exec -T "$svc" node --input-type=module - "$svc"
 done
 
 for svc in gateway admin; do

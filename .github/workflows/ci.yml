@@ -62,6 +62,9 @@ jobs:
     if: github.repository == 'SingleTuber/dj-wunschportal' && github.ref == 'refs/heads/feat/deploy-01-produktivfaehigkeit' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    outputs:
+      scan_status: ${{ steps.scan.outputs.status }}
+      scan_sha: ${{ steps.scan.outputs.sha }}
     defaults:
       run:
         shell: bash
@@ -106,9 +109,17 @@ jobs:
         run: |
           set -euo pipefail
           sudo env PATH="$PATH" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted MWP_ALLOW_ISOLATED_DOCKER_TEST=YES GITHUB_SHA="$GITHUB_SHA" RUNNER_TEMP="$RUNNER_TEMP" bash scripts/smoke-compose.sh
-      - name: Scan all final runtime images without upload
+      # Physical scan stays on this runner: Compose and Trivy must use the exact
+      # same local image IDs, without registry, artifact or cache transfers.
+      # The required image-security job below evaluates the result independently.
+      - name: Scan all final runtime images locally for the image-security job
+        id: scan
         if: ${{ !cancelled() && steps.candidates.outcome != 'skipped' && steps.foundation.outcome == 'success' }}
-        run: bash scripts/ci-scan-images.sh
+        run: |
+          set -euo pipefail
+          if bash scripts/ci-scan-images.sh; then status=PASS; else status=FAIL; fi
+          printf 'status=%s\nsha=%s\n' "$status" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          printf '### Local image scan: %s\nSee required image-security job for the gate.\n' "$status" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify no tracked changes
         if: ${{ !cancelled() }}
         run: git diff --exit-code
@@ -122,3 +133,24 @@ jobs:
             if docker image inspect "$tag" >/dev/null 2>&1; then docker image rm "$tag"; fi
           done
           rm -rf -- "$RUNNER_TEMP/mwp-candidate-$GITHUB_SHA"
+
+  image-security:
+    # Evaluate even if native Compose failed; never accept an absent scan result.
+    if: ${{ always() && !cancelled() && github.repository == 'SingleTuber/dj-wunschportal' && github.ref == 'refs/heads/feat/deploy-01-produktivfaehigkeit' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    needs: native-compose
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Enforce same-commit local image-scan result
+        shell: bash
+        env:
+          MWP_SCAN_STATUS: ${{ needs.native-compose.outputs.scan_status }}
+          MWP_SCAN_SHA: ${{ needs.native-compose.outputs.scan_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_ENVIRONMENT" != github-hosted || "$RUNNER_OS" != Linux || ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ || "$MWP_SCAN_SHA" != "$GITHUB_SHA" || "$MWP_SCAN_STATUS" != PASS ]]; then
+            echo 'MWP_IMAGE_SECURITY_GATE=FAIL (failed, missing or mismatched local scan)' >&2
+            exit 1
+          fi
+          echo 'MWP_IMAGE_SECURITY_GATE=PASS'
+          printf '### Image security passed\n- Commit: %s\n- Original local candidate images scanned on native-compose runner\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

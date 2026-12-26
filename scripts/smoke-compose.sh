@@ -2,6 +2,7 @@
 # Only for an explicitly authorized disposable Linux CI runner with an empty Docker daemon.
 # Never run on mwp-server or against production Docker; no global cleanup.
 set -Eeuo pipefail
+umask 077
 [[ "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${MWP_ALLOW_ISOLATED_DOCKER_TEST:-}" == YES && "$(id -u)" == 0 ]] || {
   echo "MWP_COMPOSE_SMOKE=REFUSED (requires disposable GitHub-hosted root CI and explicit opt-in)" >&2; exit 2;
 }
@@ -9,15 +10,26 @@ set -Eeuo pipefail
 [[ "$(docker context show)" == default && -z "$(docker ps -aq)" ]] || exit 2
 cd -- "$(dirname -- "$0")/.."
 root="$(mktemp -d /var/lib/mwp-ci-XXXXXXXX)"
+trap 'rm -rf -- "$root"' EXIT
 project="mwp-ci-$(basename "$root" | tr '[:upper:]' '[:lower:]')"
 export COMPOSE_PROJECT_NAME="$project"
 envfile="$root/test.env"
-compose=(docker compose --project-name "$project" --env-file "$envfile" -f compose.yml)
+[[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+candidate="$RUNNER_TEMP/mwp-candidate-$GITHUB_SHA"
+override="$root/candidate.yml"
+printf 'services:\n' > "$override"
+for svc in core gateway admin; do
+  tag="mwp-ci-candidate-$svc:$GITHUB_SHA"
+  [[ "$(cat "$candidate/$svc.id")" =~ ^sha256:[a-f0-9]{64}$ ]]
+  [[ "$(docker image inspect --format '{{.Id}}' "$tag")" == "$(cat "$candidate/$svc.id")" ]]
+  printf '  %s:\n    image: %s\n    pull_policy: never\n' "$svc" "$tag" >> "$override"
+done
+compose=(docker compose --project-name "$project" --env-file "$envfile" -f compose.yml -f "$override")
 cleanup(){
   local ec=$?
   trap - EXIT
   if [[ -f "$envfile" ]]; then
-    "${compose[@]}" down --timeout 30 --remove-orphans --rmi local || ec=1
+    timeout 90s "${compose[@]}" down --timeout 30 --remove-orphans || ec=1
   fi
   rm -rf -- "$root"
   exit "$ec"
@@ -56,8 +68,8 @@ MWP_ADMIN_SUBNET_V6=fd42:abcd:221::/64
 MWP_PUBLIC_GUEST_ORIGIN=https://music.example.test
 MWP_ADMIN_ORIGIN=https://dj.example.test
 ENV
-"${compose[@]}" config --format json | node scripts/check-compose.mjs --host
-"${compose[@]}" up -d --build
+"${compose[@]}" config --format json | node scripts/check-compose.mjs --host --candidate "$GITHUB_SHA"
+"${compose[@]}" up -d --no-build --pull never
 # Intentionally don't use up --wait: gateway/admin readiness remains false in this phase.
 for svc in gateway admin; do
   for ((i=0;i<30;i++)); do
@@ -70,9 +82,11 @@ done
 "${compose[@]}" exec -T core node /app/scripts/healthcheck.mjs core ready
 # Inspect actual Docker resource state without printing environment or secrets.
 for svc in core gateway admin; do
+  [[ "$(docker inspect --format '{{.Image}}' "$("${compose[@]}" ps -q "$svc")")" == "$(cat "$candidate/$svc.id")" ]]
   docker inspect "$("${compose[@]}" ps -q "$svc")" | node --input-type=module -e '
 import assert from "node:assert/strict"; import fs from "node:fs";
 const s=process.argv[1],x=JSON.parse(fs.readFileSync(0))[0],h=x.HostConfig;
+assert.deepEqual(h.Ulimits.filter(x=>x.Name==="nofile"),[{Name:"nofile",Hard:4096,Soft:4096}]);
 assert(h.ReadonlyRootfs&&!h.Privileged&&h.Init&&h.CapDrop.includes("ALL"));
 assert(h.SecurityOpt.some(v=>v.startsWith("no-new-privileges")));
 assert.equal(x.Config.User,({core:"10001:10001",gateway:"10002:10002",admin:"10003:10003"})[s]);
@@ -94,6 +108,19 @@ import fs from "node:fs";
 import {spawnSync} from "node:child_process";
 import {DatabaseSync} from "node:sqlite";
 const service=process.argv[2];
+const limits=fs.readFileSync("/proc/1/limits","utf8");
+assert.match(limits,/^Max open files\s+4096\s+4096\s+/m);
+const servicePids=fs.readdirSync("/proc").filter(p=>/^\d+$/.test(p)&&p!==String(process.pid)).filter(p=>{
+  try{return fs.readFileSync("/proc/"+p+"/cmdline","utf8").includes("dist/"+service+"/src/main.mjs");}catch{return false;}
+});
+assert.equal(servicePids.length,1,"service process not identified");
+const proc="/proc/"+servicePids[0];
+assert.match(fs.readFileSync(proc+"/limits","utf8"),/^Max open files\s+4096\s+4096\s+/m);
+const procStatus=fs.readFileSync(proc+"/status","utf8");
+console.log("MWP_SERVICE_BASELINE_"+service+"="+JSON.stringify({fd:fs.readdirSync(proc+"/fd").length,rss:procStatus.match(/^VmRSS:\s+(\d+)/m)?.[1],threads:procStatus.match(/^Threads:\s+(\d+)/m)?.[1]}));
+const runtime=fs.readFileSync(process.execPath);
+const {createHash}=await import("node:crypto");
+console.log("MWP_NODE_SHA256_"+service+"="+createHash("sha256").update(runtime).digest("hex"));
 assert.equal(process.version,"v24.24.0");
 assert.equal(process.versions.openssl,"3.5.10");
 console.log("MWP_NODE_RUNTIME_"+service+"="+JSON.stringify({node:process.version,openssl:process.versions.openssl,sqlite:process.versions.sqlite,undici:process.versions.undici,icu:process.versions.icu,modules:process.versions.modules}));
@@ -111,8 +138,13 @@ for(const [pkg,min] of Object.entries(versions)){
  assert.equal(spawnSync("/usr/bin/dpkg",["--compare-versions",result.stdout,"ge",min]).status,0,"below known security fix: "+pkg);
 }
 assert.equal(fs.existsSync("/app/node_modules"),service==="admin");
-const db=new DatabaseSync(":memory:"); assert.equal(db.prepare("SELECT 1 AS value").get().value,1);db.close();
+const db=new DatabaseSync(":memory:"); console.log("MWP_SQLITE_"+service+"="+JSON.stringify({source:db.prepare("SELECT sqlite_source_id() AS id").get().id,options:db.prepare("PRAGMA compile_options").all()})); assert.equal(db.prepare("SELECT 1 AS value").get().value,1);db.close();
+const libs=spawnSync("/usr/bin/ldd",[process.execPath],{encoding:"utf8",timeout:2000});
+assert.equal(libs.status,0);assert(!libs.stdout.includes("not found"));
+console.log("MWP_NODE_LIBRARIES_"+service+"="+libs.stdout.split("\n").map(line=>line.trim().replace(/\s+\(0x[0-9a-f]+\)/g,"")).filter(Boolean).join(";"));
 if(service==="core"){
+ assert.equal(fs.statSync("/data/portal.sqlite").mode&0o777,0o600);
+ assert.equal(fs.statSync("/ipc/lock/core.lock").mode&0o777,0o600);
  const r=spawnSync("/usr/bin/flock",["--version"],{encoding:"utf8"}); assert.equal(r.status,0);
 }
 console.log("MWP_RUNTIME_MINIMAL_"+service+"=PASS");
@@ -140,8 +172,13 @@ async function request(method,path) {
  return new Promise((resolve,reject)=>{const r=http.request({socketPath:"/ipc/"+own+"/core.sock",method,path,signal:AbortSignal.timeout(2000)},res=>{res.resume();res.on("end",()=>resolve(res.statusCode))});r.on("error",reject);r.end()});
 }
 assert.equal(await request("GET","/health/ready"),200);
-assert.equal(await request("GET",guest?"/requests":"/submissions"),403);
-assert.equal(await request("POST",guest?"/event/end":"/requests"),403);
+const sampleId="12345678-1234-4234-8234-123456789abc";
+for(const path of guest?["/requests","/events","/requests/page/"+sampleId+"/open/1"]:["/submissions","/submissions/events","/submissions/history/"+sampleId+"/1"])
+ assert.equal(await request("GET",path),403);
+for(const path of guest?["/event/start","/event/end","/submissions/limits","/submissions/pause","/submissions/resume","/requests/1/reserved","/requests/1/played","/requests/1/rejected"]:["/requests"])
+ assert.equal(await request("POST",path),403);
+for(const method of ["PUT","PATCH","DELETE","HEAD","OPTIONS"])
+ assert.equal(await request(method,guest?"/submissions":"/requests"),403);
 // With even the correct per-service proof, a peer from the container itself is denied.
 const host=guest?"music.example.test":"dj.example.test";
 const proof=fs.readFileSync("/run/mwp-secrets/proxy","utf8").trim();
@@ -224,13 +261,39 @@ done
 if ! grep -q '^MWP_NATIVE_F11_DJ_WINDOW=OPEN$' "$root/f11-load.log"; then
   cat "$root/f11-load.log"; exit 1
 fi
+docker stats --no-stream --format 'MWP_SERVICE_LOAD {{.Name}} CPU={{.CPUPerc}} MEM={{.MemUsage}} PIDS={{.PIDs}}' $("${compose[@]}" ps -q)
 if ! "${compose[@]}" exec -T admin node --input-type=module -e "$(cat scripts/check-f11-dj-native.mjs)" < "$root/synthetic-password"; then cat "$root/f11-load.log"; exit 1; fi
 if ! wait "$f11_pid"; then cat "$root/f11-load.log"; exit 1; fi
 cat "$root/f11-load.log"
 grep -q '^MWP_NATIVE_F11_GUEST_LOAD=PASS$' "$root/f11-load.log"
 # Abrupt Core exit/recreation must recover the socket and SQLite without deleting the data directory.
+old_core="$("${compose[@]}" ps -q core)"
+snapshot(){
+  "${compose[@]}" exec -T admin node --input-type=module -e '
+import http from "node:http";
+const status=await new Promise((resolve,reject)=>{
+ const r=http.get({socketPath:"/ipc/admin/core.sock",path:"/requests",signal:AbortSignal.timeout(2000)},res=>{if(res.statusCode!==200)return reject(Error("snapshot failed"));let data="";res.on("data",c=>data+=c);res.on("end",()=>resolve(data));});r.on("error",reject);
+});
+const list=JSON.parse(status);for(const group of ["open","played","rejected"])if(list[group].length!==list.totals[group])throw Error("snapshot incomplete");
+process.stdout.write(status);
+'
+}
+# Non-default controls must survive the same actual data directory across recreation.
+"${compose[@]}" exec -T admin node --input-type=module - <<'JS'
+import assert from "node:assert/strict";
+import {loadWebConfig} from "/app/dist/shared/runtime-config.mjs";
+import {createCoreClient} from "/app/dist/shared/core-client.mjs";
+const core=createCoreClient(loadWebConfig("admin")),list=JSON.parse(await core.callCore("/requests"));
+await core.callCore("/submissions/limits","POST",new URLSearchParams({eventId:list.event.id,maxOpen:"4",cooldownSeconds:"7",expectedMaxOpen:String(list.limits.maxOpen),expectedCooldownSeconds:String(list.limits.cooldownSeconds)}));
+await core.callCore("/submissions/pause","POST",new URLSearchParams({eventId:list.event.id}));
+const changed=JSON.parse(await core.callCore("/requests"));assert(changed.paused);assert.deepEqual(changed.limits,{maxOpen:4,cooldownSeconds:7});
+JS
+snapshot > "$root/before.json"
 "${compose[@]}" kill -s SIGKILL core
-"${compose[@]}" up -d --no-deps core
+"${compose[@]}" up -d --no-deps --force-recreate --no-build --pull never core
+new_core="$("${compose[@]}" ps -q core)"
+[[ -n "$new_core" && "$new_core" != "$old_core" ]]
+[[ "$(docker inspect --format '{{.Image}}' "$new_core")" == "$(cat "$candidate/core.id")" ]]
 for ((i=0;i<45;i++)); do
  if "${compose[@]}" exec -T core node /app/scripts/healthcheck.mjs core ready >/dev/null 2>&1; then break; fi
  sleep 1
@@ -244,5 +307,50 @@ const event=await new Promise((resolve,reject)=>{
 });
 assert.equal(event.name,"synthetic-ci-event");
 JS
+snapshot > "$root/after.json"
+cmp -- "$root/before.json" "$root/after.json"
 echo "MWP_RESTART_PERSISTENCE=PASS"
+# Clean stop/start and independent web replacement with atomic synthetic credential/proof rotation.
+"${compose[@]}" stop -t 30 core
+"${compose[@]}" start core
+for ((i=0;i<45;i++)); do
+ if "${compose[@]}" exec -T core node /app/scripts/healthcheck.mjs core ready >/dev/null 2>&1; then break; fi
+ sleep 1
+done
+"${compose[@]}" exec -T core node /app/scripts/healthcheck.mjs core ready
+snapshot > "$root/after-stop-start.json"
+cmp -- "$root/before.json" "$root/after-stop-start.json"
+node scripts/rotate-ci-credentials.mjs "$root"
+"${compose[@]}" config --format json | node scripts/check-compose.mjs --host --candidate "$GITHUB_SHA"
+for svc in gateway admin; do
+  old="$("${compose[@]}" ps -q "$svc")"
+  "${compose[@]}" up -d --force-recreate --no-deps --no-build --pull never "$svc"
+  new="$("${compose[@]}" ps -q "$svc")"
+  [[ -n "$new" && "$new" != "$old" ]]
+  [[ "$(docker inspect --format '{{.Image}}' "$new")" == "$(cat "$candidate/$svc.id")" ]]
+  for ((i=0;i<30;i++)); do
+    if "${compose[@]}" exec -T "$svc" node /app/scripts/healthcheck.mjs "$svc" live >/dev/null 2>&1; then break; fi
+    sleep 1
+  done
+  "${compose[@]}" exec -T "$svc" node /app/scripts/healthcheck.mjs "$svc" live
+done
+"${compose[@]}" exec -T admin node --input-type=module -e "$(cat scripts/check-rotated-auth-native.mjs)" < "$root/rotation-passwords"
+node --input-type=module - "$root" <<'JS'
+import assert from "node:assert/strict"; import fs from "node:fs"; import http from "node:http";
+for(const [v4,v6,host,port,file,path] of [
+ ["172.29.220.2","fd42:abcd:220::2","music.example.test",3100,"g-proof","/wunsch"],
+ ["172.29.221.2","fd42:abcd:221::2","dj.example.test",3101,"a-proof","/"]
+]){
+ const root=process.argv[2],fresh=fs.readFileSync(root+"/"+file,"utf8").trim(),old=fs.readFileSync(root+"/"+file+".old","utf8").trim();
+ for(const hostname of [v4,v6]){
+  async function get(proof){return new Promise((ok,no)=>{
+   const r=http.get({hostname,port,path,headers:{host,"x-mwp-proxy-proof":proof,"x-mwp-client-ip":"192.0.2.23"},signal:AbortSignal.timeout(2000)},res=>{res.resume();res.on("end",()=>ok(res.statusCode));});r.on("error",no);
+  });}
+  assert.equal(await get(old),403);assert.equal(await get(fresh),503);
+ }
+}
+JS
+snapshot > "$root/after-rotation.json"
+cmp -- "$root/before.json" "$root/after-rotation.json"
+echo "MWP_NATIVE_RECREATE_AND_ROTATION=PASS"
 echo "MWP_COMPOSE_SMOKE=PASS (foundation only; web services intentionally gated)"

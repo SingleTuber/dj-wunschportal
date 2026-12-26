@@ -62,20 +62,33 @@ try{
   async function wave(n,concurrency,work){const r=[];for(let i=0;i<n;i+=concurrency)r.push(...await Promise.all(
     Array.from({length:Math.min(concurrency,n-i)},(_,k)=>work(i+k))));return r;}
   async function timed(work){const t=performance.now(),r=await work();timings.push(performance.now()-t);return r;}
-  const pages=await wave(200,32,()=>timed(()=>send("/wunsch")));
-  check(pages.every(r=>r.status===200));
-  const eventId=pages[0].body.match(/name="eventId" value="([a-f0-9-]{36})"/)?.[1];
-  const cookies=pages.map(r=>r.headers["set-cookie"]?.[0]?.split(";")[0]);
-  check(!!eventId&&cookies.every(c=>c?.startsWith("__Host-mwp_guest="))&&new Set(cookies).size===200);
-  await sleep(2200);
-  const streams=await wave(200,32,i=>send("/wunsch/aktuell",{cookie:cookies[i],stream:true}));
-  check(streams.every(s=>s.status===200&&s.last?.eventId===eventId));
+  // Full initial arrival including the JavaScript and first SSE state in a paced 2s wave.
+  const pages=[],cookies=[],streams=[];let eventId;
+  const arrival=performance.now();
+  for(let i=0;i<200;i+=10){
+    await sleep(Math.max(0,arrival+i*10-performance.now()));
+    await Promise.all(Array.from({length:10},(_,k)=>(async()=>{
+      const index=i+k,page=await timed(()=>send("/wunsch"));check(page.status===200&&page.body.includes("Seite manuell aktualisieren"));
+      pages[index]=page;
+      const id=page.body.match(/name="eventId" value="([a-f0-9-]{36})"/)?.[1];if(!eventId)eventId=id;check(id===eventId);
+      const cookie=page.headers["set-cookie"]?.[0]?.split(";")[0];check(cookie?.startsWith("__Host-mwp_guest="));cookies[index]=cookie;
+      check((await send("/annahme.js",{cookie})).status===200);
+      const stream=await send("/wunsch/aktuell",{cookie,stream:true});check(stream.status===200&&stream.last?.eventId===eventId);streams[index]=stream;
+    })()));
+  }
+  check(!!eventId&&new Set(cookies).size===200&&streams.length===200);
+  console.log("MWP_NATIVE_R05_ARRIVAL="+JSON.stringify({html:pages.length,js:cookies.length,sse:streams.length,elapsedMs:Math.round(performance.now()-arrival)}));
   await sleep(2200);
   const submitted=await wave(200,24,i=>timed(()=>send("/wunsch",{cookie:cookies[i],form:{
     eventId,title:"Synthetic native F11 "+(i%190),artist:"Synthetic native artist"
   }})));
   check(submitted.filter(r=>r.status===303).length===190&&submitted.filter(r=>r.status===422).length===10);
-  await sleep(1600);
+  await sleep(2300);
+  const successful=submitted.map((r,i)=>({r,i})).filter(({r})=>r.status===303);
+  const confirmed=await wave(successful.length,24,k=>send(successful[k].r.headers.location,{cookie:cookies[successful[k].i]}));
+  check(confirmed.every(r=>r.status===200&&r.body.includes("Deine Musikwünsche")));
+  console.log("MWP_NATIVE_R05_CONFIRMED="+confirmed.length);
+  await sleep(2300);
   function fresh(){return "__Host-mwp_guest="+eventId+"."+randomBytes(32).toString("base64url");}
   streams.push(...await wave(100,24,()=>send("/wunsch/aktuell",{cookie:fresh(),stream:true})));
   check(streams.every(s=>s.status===200&&!s.closed)&&streams.length===300);
@@ -107,7 +120,7 @@ try{
   check(p95<1000&&live.size===0&&after.fd<=baseline.fd+16);
   console.log("MWP_NATIVE_F11_LOAD_METRICS="+JSON.stringify({profiles:200,gatewayStreams:300,coreGuestStreams:400,
     accepted:190,duplicate:10,reconnected:100,p95Ms:Math.round(p95*100)/100,elapsedMs:Math.round(performance.now()-start),
-    baseline,peak,after,cpuUserUs:used.user,cpuSystemUs:used.system}));
+    measurementScope:"test client and isolated gateway listener process",baseline,peak,after,cpuUserUs:used.user,cpuSystemUs:used.system}));
   console.log("MWP_NATIVE_F11_GUEST_LOAD=PASS");
 }catch{console.error("MWP_NATIVE_F11_GUEST_LOAD=FAIL");process.exitCode=1;}
 finally{for(const entry of live)entry.close();if(server){server.closeAllConnections();server.close();}}

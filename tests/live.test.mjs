@@ -298,3 +298,12 @@ test("Authentifizierte DJ-Liste respektiert Retry-After und bündelt Änderungen
   assert.equal(target.innerHTML,"Wieder aktuell");assert.equal(b.warning.hidden,true);
   await b.tick();assert.equal(b.timeouts.size,0);
 });
+test("R04/R05: live warning remains until valid guest frame and returns for invalid frame",()=>{
+ const b=browser(submissionScript);
+ assert.equal(b.connection.hidden,false);
+ b.sources[0].send('{"eventId":"","paused":"false"}');
+ assert.equal(b.connection.hidden,false);
+ b.tick();const next=b.sources[1];next.send('{"eventId":"","paused":false}');
+ assert.equal(b.connection.hidden,true);
+ next.send('not JSON');assert.equal(b.connection.hidden,false);
+});

@@ -15,6 +15,9 @@ const guest = Object.freeze({streams:3,attempts:5,window:10_000});
 export const trafficPolicies = Object.freeze({
   gateway:Object.freeze({short:64,streams:400,all:rate(100,250),post:rate(20,220),
     source:Object.freeze({all:rate(100,220),post:rate(15,210),streams:300}),guest}),
+  // Only an immutable static JS response; no DB/SSE or mutations in this separately bounded budget.
+  gatewayScript:Object.freeze({short:16,streams:0,all:rate(100,220),post:rate(1,1),
+    source:Object.freeze({all:rate(100,200),post:rate(1,1),streams:0})}),
   admin:Object.freeze({short:16,streams:8,all:rate(20,40),post:rate(10,20),
     source:Object.freeze({all:rate(20,40),post:rate(10,20),streams:8})}),
   coreGuest:Object.freeze({short:64,streams:400,all:rate(200,500),post:rate(20,220),guest}),

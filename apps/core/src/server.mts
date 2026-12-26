@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { fail, reply } from "../../shared/portal-http.mjs";
+import { fail, reply, MutationNotApplied } from "../../shared/portal-http.mjs";
 import { enforceCorePolicy, type Scope } from "../../shared/core-policy.mjs";
 import { TrafficBudget, trafficPolicies } from "../../shared/traffic-budget.mjs";
 import { headerValues } from "../../shared/request-guard.mjs";
@@ -22,7 +22,10 @@ export function coreHandler(portal: Portal, scope: Scope, available: () => boole
         const ready = available() && portal.isReady();
         return reply(res, ready ? 200 : 503, JSON.stringify({ service: "core", status: ready ? "ok" : "unavailable", ready }), "application/json");
       }
-      if (!available() || (scope !== "local" && !portal.isOperational())) return reply(res, 503, "Der Core ist gerade nicht bereit.");
+      if (!available() || !portal.isOperational()) {
+        if (req.method === "POST") throw new MutationNotApplied();
+        return reply(res, 503, "Der Core ist gerade nicht bereit.");
+      }
       await portal.route(req, res);
   };
   return async(req:IncomingMessage,res:ServerResponse)=>{
@@ -38,6 +41,10 @@ export function coreHandler(portal: Portal, scope: Scope, available: () => boole
       });
     } catch (error) {
       portal.recordDatabaseError(error);
+      if (error instanceof MutationNotApplied && !res.headersSent) {
+        res.setHeader("X-MWP-Mutation-Outcome", "not-started");
+        res.setHeader("Retry-After", "1");
+      }
       fail(res, error);
     }
   };

@@ -134,6 +134,27 @@ export function createMusicRequestStore(db: DatabaseSync, now: () => number = Da
     WHERE event_id = ? AND guest_hash = ? ORDER BY id DESC
   `)
   const dj = db.prepare('SELECT id, title, artist, status FROM music_requests WHERE event_id = ? ORDER BY id')
+  // Bounded keyset pages, never materialize the complete event to serialize a live view.
+  const guestPage = db.prepare(`SELECT id,title,artist,status FROM music_requests
+    WHERE event_id=? AND guest_hash=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT 17`)
+  const guestOpenPage = db.prepare(`SELECT id,title,artist,status FROM music_requests
+    WHERE event_id=? AND guest_hash=? AND status IN ('received','reserved') AND (?=0 OR id<?) ORDER BY id DESC LIMIT 17`);
+  const guestOpenCount = db.prepare("SELECT COUNT(*) AS n FROM music_requests WHERE event_id=? AND guest_hash=? AND status IN ('received','reserved')");
+  const guestCount = db.prepare('SELECT COUNT(*) AS n FROM music_requests WHERE event_id=? AND guest_hash=?')
+  const predicates = {open:"status IN ('received','reserved')",played:"status='played'",rejected:"status='rejected'"} as const
+  type Group = keyof typeof predicates
+  const groups = Object.fromEntries((Object.keys(predicates) as Group[]).map(group=>[group,{
+    items:db.prepare(`SELECT id,title,artist,status FROM music_requests WHERE event_id=? AND id>? AND ${predicates[group]} ORDER BY id LIMIT ?`),
+    count:db.prepare(`SELECT COUNT(*) AS n FROM music_requests WHERE event_id=? AND ${predicates[group]}`)
+  }])) as Record<Group,{items:ReturnType<DatabaseSync['prepare']>;count:ReturnType<DatabaseSync['prepare']>}>
+  function djPage(eventId:string,group:Group,after=0) {
+    const limit=group==="open"?200:40
+    const rows=groups[group].items.all(eventId,after,limit+1)
+    const songs=rows.slice(0,limit)
+    return {songs,total:Number(groups[group].count.get(eventId)!.n),
+      next:rows.length>limit?Number(songs.at(-1)!.id):undefined}
+  }
+
 
   return {
     changeStatus,
@@ -141,6 +162,20 @@ export function createMusicRequestStore(db: DatabaseSync, now: () => number = Da
     restriction,
     setLimits(eventId: string, settings: Limits) {
       saveLimits.run(eventId, settings.maxOpen, settings.cooldownSeconds)
+    },
+    guestPage(eventId:string,guestHash:string,before=0,openOnly=false) {
+      const rows=(openOnly?guestOpenPage:guestPage).all(eventId,guestHash,before,before), part=rows.slice(0,16);
+      return {wishes:part.map(({title,artist,status})=>({title,artist,status})),
+        total:Number((openOnly?guestOpenCount:guestCount).get(eventId,guestHash)!.n),
+        openTotal:Number(guestOpenCount.get(eventId,guestHash)!.n),
+        next:rows.length>16?Number(part.at(-1)!.id):undefined};
+    },
+    djPage,
+    djOverview(eventId:string) {
+      const open=djPage(eventId,"open"),played=djPage(eventId,"played"),rejected=djPage(eventId,"rejected");
+      return {open:open.songs,played:played.songs,rejected:rejected.songs,
+        totals:{open:open.total,played:played.total,rejected:rejected.total},
+        next:{open:open.next,played:played.next,rejected:rejected.next}};
     },
     forGuest(eventId: string, guestHash: string) {
       return personal.all(eventId, guestHash)

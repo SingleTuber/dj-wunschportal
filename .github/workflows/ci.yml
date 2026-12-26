@@ -99,13 +99,26 @@ jobs:
           set -euo pipefail
           npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
           npm run build
+      - name: Build immutable local runtime candidates
+        id: candidates
+        run: bash scripts/prepare-ci-images.sh
       - name: Native Compose IPC network and restart checks
         run: |
           set -euo pipefail
-          sudo env PATH="$PATH" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted MWP_ALLOW_ISOLATED_DOCKER_TEST=YES bash scripts/smoke-compose.sh
+          sudo env PATH="$PATH" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted MWP_ALLOW_ISOLATED_DOCKER_TEST=YES GITHUB_SHA="$GITHUB_SHA" RUNNER_TEMP="$RUNNER_TEMP" bash scripts/smoke-compose.sh
       - name: Scan all final runtime images without upload
-        if: ${{ !cancelled() && steps.foundation.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.candidates.outcome != 'skipped' && steps.foundation.outcome == 'success' }}
         run: bash scripts/ci-scan-images.sh
       - name: Verify no tracked changes
         if: ${{ !cancelled() }}
         run: git diff --exit-code
+      - name: Remove only candidate tags and local identity records
+        if: ${{ always() && steps.candidates.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && -z "${DOCKER_HOST:-}" && -z "${DOCKER_CONTEXT:-}" && "$(docker context show)" == default ]]
+          for service in core gateway admin; do
+            tag="mwp-ci-candidate-$service:$GITHUB_SHA"
+            if docker image inspect "$tag" >/dev/null 2>&1; then docker image rm "$tag"; fi
+          done
+          rm -rf -- "$RUNNER_TEMP/mwp-candidate-$GITHUB_SHA"

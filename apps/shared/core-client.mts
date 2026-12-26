@@ -1,6 +1,6 @@
 import { request, type IncomingMessage, type ServerResponse } from "node:http";
 import { SseWriter } from "./sse-writer.mjs";
-import { HttpError } from "./portal-http.mjs";
+import { HttpError, MutationNotApplied, MutationOutcomeUnknown } from "./portal-http.mjs";
 import { coreRouteAllowed, type Scope } from "./core-policy.mjs";
 import { isGuestOwner, type GuestOwner } from "./guest-identity.mjs";
 import type { WebConfig } from "./runtime-config.mjs";
@@ -44,18 +44,30 @@ export function createCoreClient(config: WebConfig) {
         size += chunk.length;
         if (size > limit) {
           response.destroy();
-          throw new HttpError(503, "Der Core ist gerade nicht erreichbar.");
+          throw method === "POST" ? new MutationOutcomeUnknown() : new HttpError(503, "Der Core ist gerade nicht erreichbar.");
         }
         chunks.push(chunk);
       }
       const text = Buffer.concat(chunks).toString("utf8");
       if ((response.statusCode ?? 500) >= 400) {
+        if (method === "POST" && (response.statusCode ?? 500) >= 500) {
+          if (response.statusCode === 503 && response.headers["x-mwp-mutation-outcome"] === "not-started") throw new MutationNotApplied();
+          throw new MutationOutcomeUnknown();
+        }
         throw new HttpError(response.statusCode ?? 500, text, retryAfter(response.headers["retry-after"]));
+      }
+      if (method === "POST") {
+        const expected = path === "/requests" || path === "/tables/1/requests" || path === "/event/start" ? 201 : 204;
+        if(response.statusCode !== expected) throw new MutationOutcomeUnknown();
+        if(path === "/requests" || path === "/tables/1/requests") {
+          try { const result=JSON.parse(text); if (!Number.isSafeInteger(result.id) || result.id<=0) throw Error(); }
+          catch { throw new MutationOutcomeUnknown(); }
+        }
       }
       return text;
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      throw new HttpError(503, "Der Core ist gerade nicht erreichbar.");
+      throw method === "POST" ? new MutationOutcomeUnknown() : new HttpError(503, "Der Core ist gerade nicht erreichbar.");
     }
   }
 

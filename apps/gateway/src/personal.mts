@@ -16,7 +16,7 @@ const messages = {
 };
 
 interface Wish { title: string; artist: string; status: keyof typeof messages }
-export interface Intake { eventId: string; paused: boolean; restriction?: Restriction; wishes?: Wish[] }
+export interface Intake { eventId: string; paused: boolean; restriction?: Restriction; wishes?: Wish[]; wishTotal?:number; wishBefore?:number; wishOpenTotal?:number }
 
 const cookiePolicy = {
   local: {name:"mwp_guest", attributes:"Path=/wunsch; HttpOnly; SameSite=Lax"},
@@ -63,7 +63,7 @@ export function setGuest(res: ServerResponse, mode: Mode, guest?: GuestIdentity)
     "; Max-Age=" + (guest ? 86400 : 0));
 }
 
-export function personal({ eventId, wishes = [] }: Intake, primary = false, newGuest = false) {
+export function personal({ eventId, wishes = [], wishTotal, wishBefore, wishOpenTotal }: Intake, primary = false, newGuest = false, openOnly=false) {
   const items = wishes.map(({ title, artist, status }) => {
     const [label, text] = messages[status];
     return `<li><div><strong>${escapeHtml(title)} · ${escapeHtml(artist)}</strong>
@@ -71,6 +71,8 @@ export function personal({ eventId, wishes = [] }: Intake, primary = false, newG
   }).join("");
   return `<section id="mine" data-event="${escapeHtml(eventId)}"${newGuest ? " data-new-guest" : ""}${items ? "" : " hidden"}>
     ${primary ? "<h1>Deine Musikwünsche</h1>" : "<h2>Deine Musikwünsche</h2>"}<ul aria-live="polite" aria-relevant="additions text">${items}</ul>
+    <p id="wish-more"${wishBefore?"":" hidden"}><span id="wish-total">${wishBefore?`${openOnly?"Offene":"Neueste"} ${wishes.length} von ${wishTotal} Wünschen. `:""}</span><a id="wish-history" href="${wishBefore?`/wunsch/verlauf/${escapeHtml(eventId)}/${openOnly?"open/":""}${wishBefore}`:"/wunsch"}">${openOnly?"Weitere offene Wünsche":"Ältere Wünsche ansehen"}</a></p>
+    ${openOnly?"":`<p id="wish-open"${wishBefore&&wishOpenTotal?"":" hidden"}><a href="/wunsch/verlauf/${escapeHtml(eventId)}/open/0">Alle offenen Wünsche (<span id="wish-open-total">${wishOpenTotal??0}</span>) ansehen</a></p>`}
     <a href="/wunsch">Aktualisieren</a></section>`;
 }
 
@@ -114,10 +116,14 @@ function updateForm(paused, restriction) {
   }
   refresh();
 }
-if (form && Number(limit.dataset.wait)) updateForm(!notice.hidden, { waitSeconds: Number(limit.dataset.wait) });
+if (form) form.querySelector("button").disabled=true;
 let previous;
 const reconnectGuest = follow("/wunsch/aktuell", (event, events) => {
-  const { eventId, paused, restriction, wishes = [] } = JSON.parse(event.data);
+  const { eventId, paused, restriction, wishes = [], wishTotal, wishBefore, wishOpenTotal } = JSON.parse(event.data);
+  if(typeof eventId!=="string"||typeof paused!=="boolean"||!Array.isArray(wishes)||wishes.length>16||
+    (wishBefore!==undefined&&(!Number.isSafeInteger(wishBefore)||wishBefore<=0||!Number.isSafeInteger(wishTotal)||wishTotal<=wishes.length))||
+    (restriction!==undefined&&(!restriction||typeof restriction!=="object"|| !(restriction.full===true||(Number.isSafeInteger(restriction.waitSeconds)&&restriction.waitSeconds>0))))||
+    wishes.some(w=>typeof w.title!=="string"||typeof w.artist!=="string"||!Object.hasOwn(messages,w.status))) throw new Error("Ungültiger Live-Stand");
   if (eventId !== currentId) {
     reconnectGuest.stop();
     clearTimeout(timer);
@@ -126,9 +132,16 @@ const reconnectGuest = follow("/wunsch/aktuell", (event, events) => {
     return;
   }
   updateForm(paused, restriction);
-  if (!mine) return;
-  const snapshot = JSON.stringify(wishes);
-  if (snapshot === previous) return;
+  if (!mine) return true;
+  const more=document.querySelector("#wish-more"), total=document.querySelector("#wish-total"), link=document.querySelector("#wish-history");
+  if(more&&total&&link){
+    more.hidden=!Number.isSafeInteger(wishBefore)||wishBefore<=0;
+    if(!more.hidden){total.textContent="Neueste "+wishes.length+" von "+wishTotal+" Wünschen. ";link.href="/wunsch/verlauf/"+eventId+"/"+wishBefore;}
+  }
+  const open=document.querySelector("#wish-open"),openTotal=document.querySelector("#wish-open-total");
+  if(open&&openTotal){open.hidden=!wishBefore||!Number.isSafeInteger(wishOpenTotal)||wishOpenTotal<=0;openTotal.textContent=String(wishOpenTotal??0);}
+  const snapshot = JSON.stringify([wishes,wishBefore,wishTotal,wishOpenTotal]);
+  if (snapshot === previous) return true;
   previous = snapshot;
   const items = wishes.map(({ title, artist, status }) => {
     const [label, text] = messages[status];
@@ -147,7 +160,8 @@ const reconnectGuest = follow("/wunsch/aktuell", (event, events) => {
   });
   mine.querySelector("ul").replaceChildren(...items);
   mine.hidden = !items.length;
-});
+  return true;
+},()=>{clearTimeout(timer);if(form)form.querySelector("button").disabled=true;});
 
 // A second first visit can replace the HttpOnly cookie after our stream opened.
 // Never share identifiers or wishes. The server reads the current cookie on connect.

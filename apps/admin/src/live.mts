@@ -76,6 +76,8 @@ async function refreshList() {
     const template = document.createElement("template");
     template.innerHTML = html;
     warning.hidden = true;
+    // Do not hide connection warning when a fetch fails or the stream was lost.
+    if(streamHealthy)document.querySelector("#connection").hidden=true;
     delay = 1000;
     if (template.innerHTML === target.innerHTML) return;
     if (target.querySelector("#name") && template.content.querySelector("#name")) return;
@@ -120,4 +122,9 @@ function requestRefresh(){
   if(protectedActive||cooldown!==undefined||retry!==undefined)return;
   return flushProtected();
 }
-const reconnect = follow("/ereignisse", requestRefresh, authenticated ? requestRefresh : undefined);`;
+let streamHealthy=false;
+const reconnect = follow("/ereignisse", event=>{
+  if(event.data!=="ready"&&event.data!=="changed")throw new Error("Ungültiges Live-Signal");
+  streamHealthy=true;
+  return requestRefresh();
+},()=>{streamHealthy=false;revision++;warning.hidden=false;});`;

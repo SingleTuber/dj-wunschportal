@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { MutationNotApplied } from "../../shared/portal-http.mjs";
 import type { DatabaseSync } from "node:sqlite";
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
   if (db.isTransaction) return run();
-  db.exec("BEGIN IMMEDIATE");
+  try { db.exec("BEGIN IMMEDIATE"); }
+  catch (error) {
+    // At this exact stage the transaction has not started.
+    const code = (error as {errcode?:number})?.errcode;
+    if (typeof code === "number" && [5, 6].includes(code & 255) && !db.isTransaction) throw new MutationNotApplied();
+    throw error;
+  }
   try {
     const result = run();
     db.exec("COMMIT");
@@ -72,7 +79,7 @@ export function createEventStore(db: DatabaseSync, previousName?: string) {
   return {
     current,
     start(name: string) {
-      return insert.run(randomUUID(), name).changes === 1;
+      return transaction(db, () => insert.run(randomUUID(), name).changes === 1);
     },
     withActive<T>(id: string, operation: () => T): T | undefined {
       return transaction(db, () => current()?.id === id ? operation() : undefined);

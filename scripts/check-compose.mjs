@@ -42,14 +42,16 @@ function checkHostSources(sources) {
   }
 }
 
-export function verifyCompose(model,{host=false}={}) {
+export function verifyCompose(model,{host=false,candidate}={}) {
   check(exact(Object.keys(model.services??{}),Object.keys(ids)),"service set");
   check(exact(Object.keys(model.networks??{}),["guest","dj"]),"network set");
   check(Object.keys(model).every(k=>["name","services","networks","x-health","x-runtime"].includes(k)),"unexpected top-level resource");
   const sources=new Map(),webConfigs={};
   for(const [name,s] of Object.entries(model.services)){
-    const allowed=[...commonKeys,...(name==="core"?["network_mode"]:["networks","depends_on"])];
+    const allowed=[...commonKeys,...(candidate?["image","pull_policy"]:[]),...(name==="core"?["network_mode"]:["networks","depends_on"])];
     check(Object.keys(s).every(k=>allowed.includes(k)),"service options "+name);
+    if(candidate)check(/^[0-9a-f]{40}$/.test(candidate)&&s.image==="mwp-ci-candidate-"+name+":"+candidate&&s.pull_policy==="never","candidate image "+name);
+    check(s.ulimits?.nofile?.soft===4096&&s.ulimits?.nofile?.hard===4096&&Object.keys(s.ulimits).length===1,"nofile "+name);
     check(s.user===ids[name]&&exact((s.group_add??[]).map(String),groups[name]),"identity "+name);
     check(s.platform==="linux/amd64"&&s.read_only===true&&s.init===true&&exact(s.cap_drop??[],["ALL"])&&exact(s.security_opt??[],["no-new-privileges:true"]),"isolation "+name);
     check(s.restart==="unless-stopped"&&String(s.stop_grace_period)==="30s"&&Number(s.mem_limit)===536870912&&Number(s.pids_limit)===64&&Number(s.cpus)===(name==="core"?1.5:1),"resources "+name);
@@ -109,8 +111,9 @@ export function verifyCompose(model,{host=false}={}) {
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   try{
-    check(process.argv.length===2||(process.argv.length===3&&process.argv[2]==="--host"),"arguments");
-    verifyCompose(JSON.parse(readFileSync(0,"utf8")),{host:process.argv.includes("--host")});
+    const args=process.argv.slice(2);
+    check(args.length===0||JSON.stringify(args)===JSON.stringify(["--host"])||(args.length===3&&args[0]==="--host"&&args[1]==="--candidate"&&/^[0-9a-f]{40}$/.test(args[2])),"arguments");
+    verifyCompose(JSON.parse(readFileSync(0,"utf8")),{host:process.argv.includes("--host"),candidate:args[2]});
     console.log("MWP_COMPOSE_PREFLIGHT=PASS");
   }catch{console.error("MWP_COMPOSE_PREFLIGHT=FAIL (configuration or filesystem policy)");process.exitCode=1;}
 }

@@ -15,11 +15,16 @@ import { createMusicRequestStore } from "../dist/core/src/music-requests.mjs";
 // readers are still open. Keep one cleanup per test/subtest, not one per resource.
 const fixtures = new WeakMap();
 
+async function bounded(work,ms=30000) {
+  let timer;
+  try {return await Promise.race([Promise.resolve().then(work),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("Fixture cleanup timeout")),ms);})]);}
+  finally {clearTimeout(timer);}
+}
 async function closeFixture({ readers, services }) {
   const errors = [];
   for (const stage of [readers.slice().reverse(), services.slice().reverse()]) {
     for (const close of stage) {
-      try { await close(); } catch (error) { errors.push(error); }
+      try { await bounded(close); } catch (error) { errors.push(error); }
     }
   }
   if (errors.length) throw new AggregateError(errors, "Portal test fixture cleanup failed");
@@ -66,9 +71,21 @@ async function start(t, service, env) {
   });
   const lines = createInterface({ input: child.stdout });
   const closed = once(child, "close");
-  fixture(t).services.push(async () => { lines.close(); child.kill(); await closed; });
+  let started=false;
+  fixture(t).services.push(async () => {
+    lines.close();
+    if(child.exitCode===null&&child.signalCode===null)child.kill();
+    let result;
+    try{result=await bounded(()=>closed,20000);}
+    catch(error){child.kill("SIGKILL");await bounded(()=>closed,5000);throw error;}
+    if(started){
+      const [code,signal]=result;
+      assert(code===0||(process.platform==="win32"&&code===null&&signal==="SIGTERM"),service+" unexpected exit");
+    }
+  });
   const [line] = await Promise.race([once(lines, "line", { signal: AbortSignal.timeout(10000) }),
     closed.then(() => { throw new Error(service + " vorzeitig beendet"); })]);
+  started=true;
   return JSON.parse(line);
 }
 
@@ -107,24 +124,34 @@ async function watchIntake(t, guest, cookie) {
   });
   const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
   trackReader(t, reader);
+  return nextSseState(reader);
+}
+function nextSseState(reader){
   let pending = "";
-  async function nextState() {
+  return async function nextState() {
     for (;;) {
       while (!pending.includes("\n\n")) {
-        const { value, done } = await reader.read();
-        assert.equal(done, false);
-        pending += value;
+        const {value,done}=await reader.read();
+        assert.equal(done,false,"unexpected SSE end");
+        pending+=value;
+        assert(pending.length<=256*1024,"SSE test parser buffer exceeded");
       }
-      const end = pending.indexOf("\n\n");
-      const frame = pending.slice(0, end);
-      pending = pending.slice(end + 2);
-      if (frame.startsWith(":")) continue; // SSE heartbeat, not application state.
-      assert.ok(frame.startsWith("data: "), "SSE data frame expected");
+      const end=pending.indexOf("\n\n"),frame=pending.slice(0,end);
+      pending=pending.slice(end+2);
+      if(frame.startsWith(":"))continue;
+      assert.ok(frame.startsWith("data: "),"SSE data frame expected");
       return JSON.parse(frame.slice(6));
     }
-  }
-  return nextState;
+  };
 }
+test("R11 SSE test reader handles fragmented, coalesced and heartbeat frames",async()=>{
+ const chunks=[": heart","beat\n\nda","ta: {\"n\":1}\n\ndata: {\"n\":","2}\n\n: ignored\n\n","data: invalid\n\n"];
+ const reader={async read(){return chunks.length?{value:chunks.shift(),done:false}:{done:true};}};
+ const next=nextSseState(reader);
+ assert.deepEqual(await next(),{n:1});
+ assert.deepEqual(await next(),{n:2});
+ await assert.rejects(next());
+});
 
 async function activePortal(t) {
   const portal = await launch(t);

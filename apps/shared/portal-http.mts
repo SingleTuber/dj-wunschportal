@@ -8,6 +8,15 @@ export class HttpError extends Error {
   }
 }
 
+// Only the Core can certify that a mutation did not start. All other
+// transport/5xx failures of a submitted mutation must be treated as uncertain.
+export class MutationNotApplied extends HttpError {
+  constructor() { super(503, "Vorübergehend nicht verfügbar. Die Änderung wurde nicht begonnen.", 1); }
+}
+export class MutationOutcomeUnknown extends HttpError {
+  constructor() { super(503, "Wir konnten die Annahme der Änderung nicht bestätigen. Prüfe zuerst den aktuellen Stand. Nicht automatisch erneut senden."); }
+}
+
 export async function readForm(req: IncomingMessage, strict = false): Promise<URLSearchParams> {
   const type = req.headers["content-type"]?.split(";")[0]?.trim();
   if (type !== "application/x-www-form-urlencoded") {

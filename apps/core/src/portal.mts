@@ -8,44 +8,82 @@ import { dirname, join } from "node:path";
 import { createMusicRequestStore } from "./music-requests.mjs";
 import { createEventStore, transaction } from "./events.mjs";
 import { parseLimits } from "../../shared/limits.mjs";
-import { HttpError, readForm, reply, songFields } from "../../shared/portal-http.mjs";
+import { HttpError, MutationNotApplied, readForm, reply, songFields } from "../../shared/portal-http.mjs";
 
+const applicationId = 0x4d575031;
+const schemaVersion = 1;
 function initialize(db: DatabaseSync) {
-  try {
-    // Roll back schema upgrades too if the legacy event cannot be selected.
-    return transaction(db, () => ({
-      store: createMusicRequestStore(db),
-      events: createEventStore(db, process.env.MWP_EVENT_ID?.trim() || undefined)
-    }));
-  } catch (error) {
-    db.close();
-    throw error;
+  return transaction(db, () => ({
+    store: createMusicRequestStore(db),
+    events: createEventStore(db, process.env.MWP_EVENT_ID?.trim() || undefined)
+  }));
+}
+function schema(db: DatabaseSync) {
+  return JSON.stringify(db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all());
+}
+function openKnownProduction(db: DatabaseSync) {
+  const marker = db.prepare("PRAGMA application_id").get()?.application_id;
+  const version = db.prepare("PRAGMA user_version").get()?.user_version;
+  if (marker === 0 && version === 0 && schema(db) === "[]") {
+    return transaction(db, () => {
+      const result = initialize(db);
+      db.exec("PRAGMA application_id = " + applicationId + "; PRAGMA user_version = " + schemaVersion);
+      return result;
+    });
   }
+  // Reject unknown versions and extra/missing schema objects before running any migration.
+  if (marker !== applicationId || version !== schemaVersion) throw new Error("Unbekannte Produktionsdatenbank");
+  const expected = new DatabaseSync(":memory:");
+  try {
+    initialize(expected);
+    if (schema(db) !== schema(expected)) throw new Error("Unerwartetes Produktionsschema");
+  } finally { expected.close(); }
+  if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok"
+      || db.prepare("PRAGMA foreign_key_check").get()
+      || db.prepare(`SELECT event_id FROM music_requests UNION SELECT event_id FROM paused_submissions
+        UNION SELECT event_id FROM submission_limits EXCEPT SELECT id FROM active_event`).get())
+    throw new Error("Inkonsistenter Produktionsbestand");
+  return initialize(db);
 }
 
 export function openPortal(productionPath?: string) {
   const path = productionPath ?? (process.env.MWP_DB_PATH || join(homedir(), ".dj-wunschportal", "portal.sqlite"));
   if (!productionPath && path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(path);
-  db.exec("PRAGMA busy_timeout = 3000");
-  const { store, events } = initialize(db);
-  if (productionPath) {
-    try { db.exec("BEGIN IMMEDIATE"); db.exec("ROLLBACK"); }
-    catch (error) { db.close(); throw error; }
-  }
+  const db = new DatabaseSync(path, {allowExtension:false});
+  let initialized: ReturnType<typeof initialize>;
+  try {
+    db.exec("PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 100");
+    if (productionPath) {
+      // No legacy imports in production. Verify and initialize within the same write lock.
+      initialized = transaction(db, () => openKnownProduction(db));
+    } else initialized = initialize(db);
+  } catch (error) { db.close(); throw error; }
+  if (productionPath) db.enableDefensive(true);
+  const {store,events} = initialized;
   let ending = false, closed = false, databaseFailure = false;
+  function lockDatabase() {
+    if (databaseFailure) return;
+    databaseFailure = true;
+    // End every existing stream, including idle tabs. No more healthy heartbeats.
+    clearInterval(heartbeat);
+    for (const writer of listeners.values()) writer.destroy();
+    for (const {writer} of guestListeners.values()) writer.destroy();
+    listeners.clear();
+    guestListeners.clear();
+  }
   function recordDatabaseError(error: unknown) {
     if (error instanceof HttpError || !error || typeof error !== "object") return;
     const sqlite = error as { code?: string; errcode?: number };
     // SQLite extended result codes carry the primary result in the low byte.
     if (typeof sqlite.errcode === "number") {
       const primary = sqlite.errcode & 255;
-      if (primary !== 5 && primary !== 6 && [8, 10, 11, 13, 14, 15, 26].includes(primary)) databaseFailure = true;
+      if (primary !== 5 && primary !== 6 && [8, 10, 11, 13, 14, 15, 26].includes(primary)) lockDatabase();
     } else if (sqlite.code?.startsWith("ERR_SQLITE")) {
-      databaseFailure = true;
+      lockDatabase();
     }
   }
   function isOperational() { return !ending && !closed && !databaseFailure; }
+  function requireOperational() { if (!isOperational()) throw new MutationNotApplied(); }
   function isReady() {
     if (!isOperational()) return false;
     try {
@@ -62,6 +100,7 @@ export function openPortal(productionPath?: string) {
   type Owner = { hash: string; eventId?: string };
   const guestListeners = new Map<ServerResponse, {owner:Owner|undefined;writer:SseWriter}>();
   const heartbeat=setInterval(()=>{
+    if (!isOperational()) return;
     for(const writer of listeners.values())writer.write(": heartbeat\n\n");
     for(const {writer} of guestListeners.values())writer.write(": heartbeat\n\n");
   },ssePolicy.heartbeat);
@@ -70,10 +109,12 @@ export function openPortal(productionPath?: string) {
   function submissionState(owner?: Owner) {
     const event = events.current();
     const guestHash = owner && (owner.eventId === undefined || owner.eventId === event?.id) ? owner.hash : undefined;
+    const own=guestHash&&event?store.guestPage(event.id,guestHash):undefined;
     return JSON.stringify({
       eventId: event?.id ?? "", paused: event ? store.isPaused(event.id) : false,
       restriction: guestHash && event ? store.restriction(event.id, guestHash) : undefined,
-      wishes: guestHash && event ? store.forGuest(event.id, guestHash) : undefined
+      wishes: own?.wishes,
+      ...(own?.next?{wishTotal:own.total,wishBefore:own.next,wishOpenTotal:own.openTotal}:{})
     });
   }
   function notify(intakeChanged = false, guestHash?: string) {
@@ -108,6 +149,7 @@ export function openPortal(productionPath?: string) {
       db.close();
     },
     async route(req: IncomingMessage, res: ServerResponse) {
+      requireOperational();
       const hash = req.headers["x-guest-hash"];
       const guestHash = isGuestHash(hash) ? hash : undefined;
       const guestEvent = req.headers["x-guest-event-id"];
@@ -119,6 +161,7 @@ export function openPortal(productionPath?: string) {
       }
       if (req.method === "POST" && req.url === "/event/start") {
         const form = await readForm(req);
+        requireOperational();
         const name = form.get("name")?.trim();
         if (!name || name.length > 100 || form.getAll("name").length !== 1 || /[\x00-\x1f\x7f]/.test(name)) {
           throw new HttpError(400, "Gib einen Veranstaltungsnamen mit 1 bis 100 Zeichen ein.");
@@ -130,6 +173,7 @@ export function openPortal(productionPath?: string) {
       }
       if (req.method === "POST" && req.url === "/event/end") {
         const form = await readForm(req);
+        requireOperational();
         if (form.get("confirm") !== "yes") throw new HttpError(400, "Bestätigung erforderlich.");
         if (!events.end(form.get("eventId") ?? "")) throw stale();
         notify(true);
@@ -138,6 +182,7 @@ export function openPortal(productionPath?: string) {
       }
       if (req.method === "POST" && req.url === "/submissions/limits") {
         const form = await readForm(req);
+        requireOperational();
         const limits = parseLimits(form);
         if (!limits || form.getAll("eventId").length !== 1) {
           throw new HttpError(400, "Bitte prüfe die Eingaben für die Wunschlimits.");
@@ -161,6 +206,7 @@ export function openPortal(productionPath?: string) {
       if (req.method === "POST" && (req.url === "/submissions/pause" || req.url === "/submissions/resume")) {
         const paused = req.url === "/submissions/pause";
         const id = (await readForm(req)).get("eventId") ?? "";
+        requireOperational();
         const changed = events.withActive(id, () => store.setPaused(id, paused));
         if (changed === undefined) throw stale();
         if (changed) notify(true);
@@ -169,6 +215,7 @@ export function openPortal(productionPath?: string) {
       }
       if (req.method === "POST" && (req.url === "/requests" || req.url === "/tables/1/requests")) {
         const form = await readForm(req);
+        requireOperational();
         const fields = songFields(form);
         const eventId = form.get("eventId") ?? "";
         if (!guestHash) throw new HttpError(400, "Die Gastkennung fehlt.");
@@ -182,11 +229,24 @@ export function openPortal(productionPath?: string) {
         notify(false, guestHash);
         return reply(res, 201, JSON.stringify({ id: result }), "application/json");
       }
+      const guestHistory=/^\/submissions\/history\/([a-f0-9-]{36})\/(?:(open)\/)?(0|[1-9]\d{0,15})$/.exec(req.url??"");
+      if(req.method==="GET"&&guestHistory){
+        const event=events.current(),cursor=Number(guestHistory[3]),openOnly=guestHistory[2]==="open";
+        if(!guestHash||!event||event.id!==guestHistory[1]||owner?.eventId!==event.id||!Number.isSafeInteger(cursor)||(!openOnly&&cursor===0)) throw stale();
+        const part=store.guestPage(event.id,guestHash,cursor,openOnly);
+        return reply(res,200,JSON.stringify({eventId:event.id,wishes:part.wishes,wishTotal:part.total,wishBefore:part.next,wishOpenTotal:part.openTotal}),"application/json");
+      }
+      const djHistory=/^\/requests\/page\/([a-f0-9-]{36})\/(open|played|rejected)\/([1-9]\d{0,15})$/.exec(req.url??"");
+      if(req.method==="GET"&&djHistory){
+        const event=events.current(),cursor=Number(djHistory[3]);
+        if(!event||event.id!==djHistory[1]||!Number.isSafeInteger(cursor))throw stale();
+        return reply(res,200,JSON.stringify({event,...store.djPage(event.id,djHistory[2] as "open"|"played"|"rejected",cursor)}),"application/json");
+      }
       if (req.method === "GET" && req.url === "/requests") {
         const event = events.current();
         const list = event && {
           event, paused: store.isPaused(event.id),
-          limits: store.limits(event.id), ...store.forDj(event.id)
+          limits: store.limits(event.id), ...store.djOverview(event.id)
         };
         return reply(res, 200, JSON.stringify(list), "application/json");
       }
@@ -206,6 +266,7 @@ export function openPortal(productionPath?: string) {
       if (req.method === "POST" && match) {
         const id = Number(match[1]);
         const eventId = (await readForm(req)).get("eventId") ?? "";
+        requireOperational();
         const status = match[2] as "reserved" | "played" | "rejected";
         const result = events.withActive(eventId, () => Number.isSafeInteger(id) && store.changeStatus(eventId, id, status));
         if (result === undefined) throw stale();

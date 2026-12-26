@@ -24,3 +24,14 @@ const cases=[
   ["unsicherer Build-Arg",m=>m.services.admin.build.args={SECRET:"x"}]
 ];
 for(const [label,mutate] of cases)test("Compose verweigert "+label,()=>{const m=fixture();mutate(m);assert.throws(()=>verifyCompose(m));});
+test("CI candidate Compose exact tags and no pull; production rejects override",()=>{
+ const m=fixture(),sha="a".repeat(40);
+ for(const [name,s] of Object.entries(m.services)){s.image="mwp-ci-candidate-"+name+":"+sha;s.pull_policy="never";}
+ assert.doesNotThrow(()=>verifyCompose(m,{candidate:sha}));
+ assert.throws(()=>verifyCompose(m));
+ m.services.core.image="mwp-ci-candidate-gateway:"+sha;
+ assert.throws(()=>verifyCompose(m,{candidate:sha}));
+});
+test("Compose rejects wrong nofile hard or soft limit",()=>{
+ for(const key of ["hard","soft"]){const m=fixture();m.services.core.ulimits.nofile[key]=4095;assert.throws(()=>verifyCompose(m));}
+});

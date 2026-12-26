@@ -12,7 +12,11 @@ const adminPost = new Set(["/event/start", "/event/end", "/submissions/limits", 
 export function coreRouteAllowed(scope: Scope, method: string | undefined, path: string | undefined): boolean {
   if (scope === "local") return true; // Local-only compatibility; production creates no local listener.
   if (!path) return false;
-  if (method === "GET") return health.has(path) || (scope === "guest" ? guestGet.has(path) : adminGet.has(path));
+  if (method === "GET") {
+    const match=(scope==="guest"?/^\/submissions\/history\/([a-f0-9-]{36})\/(?:open\/)?(0|[1-9]\d{0,15})$/:/^\/requests\/page\/([a-f0-9-]{36})\/(?:open|played|rejected)\/([1-9]\d{0,15})$/).exec(path);
+    return health.has(path)||(scope==="guest"?guestGet.has(path):adminGet.has(path))||
+      (!!match&&isEventId(match[1])&&Number.isSafeInteger(Number(match[2]))&&(match[2]!=="0"||path.includes("/open/")));
+  }
   if (method !== "POST") return false;
   if (scope === "guest") return path === "/requests";
   if (adminPost.has(path)) return true;

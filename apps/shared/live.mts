@@ -11,6 +11,8 @@ function follow(url, receive, disconnected) {
   function connect() {
     if (stopped) return;
     clearTimeout(retry);
+    warning.hidden = false;
+    disconnected?.();
     source?.close();
     const current = new EventSource(url);
     source = current;
@@ -26,9 +28,14 @@ function follow(url, receive, disconnected) {
     };
     current.onmessage = event => {
       if (current !== source) return;
-      warning.hidden = true;
-      delay = 1000;
-      return receive(event, current);
+      const finish = result => { if (source===current && current.readyState===EventSource.OPEN && result===true) { warning.hidden=true; delay=1000; } };
+      try {
+        const result=receive(event,current);
+        if(result && typeof result.then==="function")return result.then(finish,()=>{warning.hidden=false;current.close();current.onerror();});
+        finish(result);
+      } catch {
+        warning.hidden=false;current.close();current.onerror();
+      }
     };
   }
   button.onclick = connect;

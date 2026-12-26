@@ -4,9 +4,9 @@ export function escapeHtml(value: string) {
 }
 
 export function page(title: string, content: string, script?: "/liste.js" | "/annahme.js") {
-  const connection = script ? `<div id="connection" role="status" hidden>
-    <p class="pause">Live-Verbindung unterbrochen. Die Anzeige kann veraltet sein. Wir verbinden dich erneut.</p>
-    <button id="reconnect" type="button" class="quiet">Jetzt neu verbinden</button></div>` : "";
+  const connection = script ? `<div id="connection" role="status">
+    <p class="pause">Live-Verbindung wird aufgebaut oder ist unterbrochen. Die Anzeige kann veraltet sein.</p>
+    <button id="reconnect" type="button" class="quiet">Jetzt neu verbinden</button> <a href="${script==="/liste.js"?"/":"/wunsch"}">Seite manuell aktualisieren</a></div>` : "";
   return `<!doctype html><html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} · DJ-Wunschportal</title>
 <style>

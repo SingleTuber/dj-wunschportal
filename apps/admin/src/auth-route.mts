@@ -86,12 +86,13 @@ export function createAdminAuthRoute(config: ProductionWebConfig, route: AdminRo
       return redirect(res, "/");
     }
     const confirmation = /^\/veranstaltung\/[a-f0-9-]+\/beenden$/.test(path);
-    const get = req.method === "GET" && (reads.has(path) || confirmation);
+    const history=/^\/verlauf\/[a-f0-9-]{36}\/(open|played|rejected)\/[1-9]\d{0,15}$/.test(path);
+    const get = req.method === "GET" && (reads.has(path) || confirmation || history);
     const fields = req.method === "POST" ? fieldsFor(path) : undefined;
     if (!get && fields === undefined) throw new HttpError(404, "Nicht gefunden.");
     const session = sessions.lookup(sessionCookie);
     if (!session) {
-      if (get && (pages.has(path) || confirmation)) return redirect(res, "/login");
+      if (get && (pages.has(path) || confirmation || history)) return redirect(res, "/login");
       unauthorized();
     }
     if (get) {
@@ -105,7 +106,7 @@ export function createAdminAuthRoute(config: ProductionWebConfig, route: AdminRo
         catch (error) { release(); throw error; }
         return;
       }
-      const current = sessions.lookup(sessionCookie, pages.has(path) || confirmation);
+      const current = sessions.lookup(sessionCookie, pages.has(path) || confirmation || history);
       if (!current) unauthorized();
       return route(req, res, { session: current });
     }

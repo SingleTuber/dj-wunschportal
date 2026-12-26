@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { forEvent, readGuest, setGuest } from "../dist/gateway/src/personal.mjs";
 import { createGatewayPortal } from "../dist/gateway/src/portal-route.mjs";
@@ -93,7 +94,7 @@ function setup(t,{storage="file"}={}){
     assert.ok(data,"last SSE state data frame expected (ignore heartbeat comments)");
     return JSON.parse(data.slice(6));
   }
-  return {route,send,start,end,invoke,guest,admin,calls,relays,frame};
+  return {route,send,start,end,invoke,guest,admin,calls,relays,frame,portal,dir,client};
 }
 const pick=res=>res.headers["set-cookie"].split(";")[0];
 const wish=(eventId,title="Synthetic wish")=>({eventId,title,artist:"Synthetic artist"});
@@ -324,4 +325,191 @@ for(const storage of ["file","memory"])test(
     elapsedMs:Math.round(elapsed),rssBefore:before.rss,rssAfter:after.rss,heapBefore:before.heapUsed,heapAfter:after.heapUsed,
     cpuUserUs:used.user,cpuSystemUs:used.system}));
   if(enforceLatency)assert.ok(overall.p95Ms<1000,`in-process ${storage} SQLite p95 ${overall.p95Ms} ms >= 1000 ms`);
+});
+
+test("R04: severe DB failure terminates both live scopes and stays unavailable",async t=>{
+  const x=setup(t),id=await x.start(),owner={eventId:id,hash:"a".repeat(64)};
+  const guest=await x.invoke(x.guest,"/submissions/events","GET",undefined,owner);
+  const admin=await x.invoke(x.admin,"/events");
+  assert.equal(guest.statusCode,200);assert.equal(admin.statusCode,200);
+  x.portal.recordDatabaseError({code:"ERR_SQLITE_ERROR",errcode:13});
+  assert(guest.destroyed&&admin.destroyed);
+  assert.equal((await x.invoke(x.admin,"/health/live")).statusCode,200);
+  assert.equal((await x.invoke(x.admin,"/health/ready")).statusCode,503);
+  assert.equal((await x.invoke(x.guest,"/submissions")).statusCode,503);
+  const write=await x.invoke(x.admin,"/event/end","POST",new URLSearchParams({eventId:id,confirm:"yes"}));
+  assert.equal(write.statusCode,503);assert.equal(write.headers["x-mwp-mutation-outcome"],"not-started");
+});
+test("R07: competing writer returns certified 503 in bounded time; recovery without restart",async t=>{
+  const x=setup(t),id=await x.start(),other=new DatabaseSync(join(x.dir,"synthetic.sqlite"));
+  try{
+    other.exec("BEGIN IMMEDIATE");
+    const start=performance.now();
+    const res=await x.invoke(x.admin,"/submissions/pause","POST",new URLSearchParams({eventId:id}));
+    assert.equal(res.statusCode,503);assert.equal(res.headers["x-mwp-mutation-outcome"],"not-started");
+    assert(performance.now()-start<1000);
+    assert.equal((await x.invoke(x.admin,"/health/ready")).statusCode,200);
+    other.exec("ROLLBACK");
+    assert.equal((await x.invoke(x.admin,"/submissions/pause","POST",new URLSearchParams({eventId:id}))).statusCode,204);
+  }finally{if(other.isTransaction)other.exec("ROLLBACK");other.close();}
+});
+test("R08: lost response followed by event end does not turn uncertainty into rejection or replay",async t=>{
+  const x=setup(t),id=await x.start(),visitor=cookie(id);
+  let mutations=0;
+  const route=createGatewayPortal(config,{...x.client,callCore:async(...args)=>{
+    if(args[1]==="POST"){
+      mutations++;await x.client.callCore(...args);await x.end(id);
+      throw new HttpError(503,"response lost");
+    }
+    return x.client.callCore(...args);
+  }});
+  const response=new Response();
+  await route(request("POST","/wunsch",{cookie:visitor,form:wish(id)}),response);
+  assert.equal(response.statusCode,503);
+  assert.match(response.body,/Annahme nicht bestätigt/);
+  assert.doesNotMatch(response.body,/Wunsch nicht gesendet/);
+  assert.equal(mutations,1);
+});
+test("R06: bounded, complete keyset history and controls with >2 MiB raw event and escaping",async t=>{
+  const x=setup(t),id=await x.start(),visitor=cookie(id),owner={eventId:id,hash:hash(visitor)};
+  const db=new DatabaseSync(join(x.dir,"synthetic.sqlite"));
+  try{
+    const add=db.prepare("INSERT INTO music_requests(event_id,title,artist,status,guest_hash) VALUES (?,?,?,?,?)");
+    db.exec("BEGIN");
+    for(let i=0;i<3200;i++)add.run(id,("<&漢".repeat(64)+i).slice(0,200),'"'.repeat(200),i<240?"received":i%2?"played":"rejected",owner.hash);
+    db.exec("COMMIT");
+  }finally{db.close();}
+  const initial=await x.invoke(x.guest,"/submissions","GET",undefined,owner);
+  assert(Buffer.byteLength(initial.body)<64*1024);
+  const state=JSON.parse(initial.body);assert.equal(state.wishTotal,3200);assert.equal(state.wishes.length,16);assert.equal(state.wishOpenTotal,240);
+  const page=await x.invoke(x.guest,"/submissions/history/"+id+"/"+state.wishBefore,"GET",undefined,owner);
+  assert.equal(JSON.parse(page.body).wishes.length,16);
+  const open=await x.invoke(x.guest,"/submissions/history/"+id+"/open/0","GET",undefined,owner);
+  const openState=JSON.parse(open.body);
+  assert.equal(openState.wishTotal,240);assert.equal(openState.wishes.length,16);assert(openState.wishes.every(w=>w.status==="received"));
+  const rendered=await x.send("GET","/wunsch",{cookie:visitor});
+  assert.match(rendered.body,/Alle offenen Wünsche/);assert.match(rendered.body,/&lt;&amp;/);
+  const other=await x.invoke(x.guest,"/submissions/history/"+id+"/"+state.wishBefore,"GET",undefined,{...owner,hash:"b".repeat(64)});
+  assert.equal(JSON.parse(other.body).wishes.length,0);
+  const list=await x.invoke(x.admin,"/requests");
+  assert(Buffer.byteLength(list.body)<2*1024*1024);
+  const content=JSON.parse(list.body);
+  assert.equal(content.open.length,200);assert.equal(content.totals.open,240);
+  const next=await x.invoke(x.admin,"/requests/page/"+id+"/open/"+content.next.open);
+  assert.equal(JSON.parse(next.body).songs.length,40);
+  assert.equal((await x.invoke(x.admin,"/submissions/pause","POST",new URLSearchParams({eventId:id}))).statusCode,204);
+  await x.end(id);
+  assert.equal((await x.invoke(x.guest,"/submissions/history/"+id+"/"+state.wishBefore,"GET",undefined,owner)).statusCode,412);
+});
+test("R09: production rejects unknown databases, accepts its own schema after restart",t=>{
+  const dir=mkdtempSync(join(tmpdir(),"mwp-db-origin-")),file=join(dir,"portal.sqlite");
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  let p=openPortal(file);assert(p.isReady());p.close();
+  p=openPortal(file);assert(p.isReady());p.close();
+  let db=new DatabaseSync(file);db.exec("CREATE TABLE unexpected(v TEXT)");db.close();
+  assert.throws(()=>openPortal(file),/Unerwartetes Produktionsschema/);
+  const legacy=join(dir,"legacy.sqlite");db=new DatabaseSync(legacy);
+  db.exec("CREATE TABLE music_requests(id INTEGER PRIMARY KEY,event_id TEXT,title TEXT,artist TEXT)");
+  db.close();
+  assert.throws(()=>openPortal(legacy),/Unbekannte Produktionsdatenbank/);
+  db=new DatabaseSync(legacy);assert.equal(db.prepare("SELECT count(*) n FROM sqlite_schema").get().n,1);db.close();
+});
+
+for(const duration of [2000,6000])test("R05: 200 shared-NAT profiles, full QR HTTP phases, "+duration+" ms arrival wave",async t=>{
+  const x=setup(t,{storage:"memory"}),id=await x.start(),streams=[],visitors=[];
+  t.after(()=>streams.forEach(s=>s.destroy()));
+  const sleep=ms=>new Promise(r=>setTimeout(r,Math.max(0,ms)));
+  const counts={html:0,script:0,sse:0,post:0,confirmation:0};
+  async function wave(work){
+    const start=performance.now();
+    for(let i=0;i<200;i+=10){
+      await sleep(start+i/200*duration-performance.now());
+      await Promise.all(Array.from({length:10},(_,k)=>work(i+k)));
+    }
+  }
+  await wave(async i=>{
+    const html=await x.send("GET","/wunsch");assert.equal(html.statusCode,200);assert.match(html.body,/Seite manuell aktualisieren/);counts.html++;
+    const visitor=pick(html);visitors[i]=visitor;
+    const script=await x.send("GET","/annahme.js",{cookie:visitor});assert.equal(script.statusCode,200);counts.script++;
+    const stream=await x.send("GET","/wunsch/aktuell",{cookie:visitor});streams.push(stream);assert.equal(stream.statusCode,200);assert.equal(x.frame(stream).eventId,id);counts.sse++;
+  });
+  // Independent submission phase: recover the ordinary shared-source budget, not bypass it.
+  await sleep(2300);
+  await wave(async i=>{
+    const posted=await x.send("POST","/wunsch",{cookie:visitors[i],form:wish(id,"Synthetic R05 "+i)});
+    assert.equal(posted.statusCode,303);counts.post++;
+    const confirmed=await x.send("GET",posted.headers.Location??posted.headers.location,{cookie:visitors[i]});
+    assert.equal(confirmed.statusCode,200);assert.match(confirmed.body,new RegExp("Synthetic R05 "+i));counts.confirmation++;
+  });
+  assert.deepEqual(counts,{html:200,script:200,sse:200,post:200,confirmation:200});
+  t.diagnostic(JSON.stringify({kind:"in-process; synthetic HTTP phases; no native, real browser or network proof",arrivalWaveMs:duration,counts}));
+});
+
+test("R09 Backup A: synthetic durable origins restored into new empty environment; no event material",async t=>{
+  const {serializeBackupA,readBackupA}=await import("../scripts/backup-a-contract.mjs");
+  const x=setup(t),id=await x.start(),visitor=cookie(id);
+  assert.equal((await x.send("POST","/wunsch",{cookie:visitor,form:wish(id,"Synthetic excluded")})).statusCode,303);
+  const origins={guestOrigin:"https://music.example.test",adminOrigin:"https://dj.example.test"};
+  const encoded=serializeBackupA(origins);
+  for(const sample of [id,hash(visitor),"Synthetic excluded","music_requests","portal.sqlite","credentials"])
+    assert(!encoded.includes(sample));
+  assert.deepEqual(readBackupA(encoded),origins);
+  for(const key of ["event","guestHash","wishes","password","credentials","sqlite","wal","shm","proxyProof"])
+    assert.throws(()=>serializeBackupA({...origins,[key]:"synthetic"}));
+  assert.throws(()=>readBackupA(encoded.replace('"version":1','"version":2')));
+  assert.throws(()=>readBackupA(encoded.replace('"origins":','"event":"synthetic","origins":')));
+  const newPath=join(x.dir,"restored.sqlite"),restored=openPortal(newPath);
+  try{
+    const handler=coreHandler(restored,"admin",()=>true);
+    assert.equal(JSON.parse((await x.invoke(handler,"/requests")).body),null);
+  }finally{restored.close();}
+  const db=new DatabaseSync(newPath);
+  try{for(const table of ["active_event","music_requests","played_music_requests","paused_submissions","submission_limits"])
+    assert.equal(db.prepare("SELECT count(*) n FROM "+table).get().n,0);
+  }finally{db.close();}
+  assert.equal(JSON.parse((await x.invoke(x.admin,"/requests")).body).event.id,id);
+});
+test("R08 known-before-write and unknown-after-dispatch are distinct for guest and DJ",async t=>{
+  const {MutationNotApplied}=await import("../dist/shared/portal-http.mjs");
+  const {createAdminPortal}=await import("../dist/admin/src/portal-route.mjs");
+  const x=setup(t),id=await x.start(),visitor=cookie(id);
+  let dispatches=0;
+  const gateway=createGatewayPortal(config,{...x.client,callCore:async(...a)=>{
+    if(a[1]==="POST"){dispatches++;throw new MutationNotApplied();}
+    return x.client.callCore(...a);
+  }});
+  const result=new Response();
+  await gateway(request("POST","/wunsch",{cookie:visitor,form:wish(id)}),result);
+  assert.equal(result.statusCode,503);assert.doesNotMatch(result.body,/Annahme nicht bestätigt/);
+  assert.equal(dispatches,1);
+  let djDispatches=0;
+  const dj=createAdminPortal({async callCore(){djDispatches++;throw new HttpError(503,"unknown");},relayEvents(){}});
+  const req=Object.assign(Readable.from([Buffer.from("eventId="+id)]),{method:"POST",url:"/annahme/pausieren",headers:{"content-type":"application/x-www-form-urlencoded"},rawHeaders:[]});
+  const response=new Response();await dj(req,response);
+  assert.equal(response.statusCode,503);assert.match(response.body,/Änderung nicht bestätigt/);assert.equal(djDispatches,1);
+});
+test("R06: raw unpaged JSON on both sides of 64 KiB, 128 KiB and 2 MiB remains bounded by pages",async t=>{
+  const x=setup(t),id=await x.start(),owner={eventId:id,hash:"c".repeat(64)};
+  const db=new DatabaseSync(join(x.dir,"synthetic.sqlite"));
+  try{
+    const add=db.prepare("INSERT INTO music_requests(event_id,title,artist,status,guest_hash) VALUES (?,?,?,?,?)");
+    const rows=[];let inserted=0;
+    for(const boundary of [64*1024,128*1024,2*1024*1024]){
+      // Worst-case JSON escaping: controlled synthetic text only, never real guest data.
+      while(Buffer.byteLength(JSON.stringify(rows))<=boundary){
+        const title="\u0001".repeat(193)+String(rows.length).padStart(7,"0"),artist="\u0002".repeat(200),status="played";
+        rows.push({title,artist,status});
+      }
+      const above=Buffer.byteLength(JSON.stringify(rows)),below=Buffer.byteLength(JSON.stringify(rows.slice(0,-1)));
+      assert(below<=boundary&&above>boundary&&above-below<2500);
+      for(const size of [rows.length-1,rows.length]){
+        db.exec("BEGIN");while(inserted<size){const r=rows[inserted++];add.run(id,r.title,r.artist,r.status,owner.hash);}db.exec("COMMIT");
+        const response=await x.invoke(x.guest,"/submissions","GET",undefined,owner);
+        const stream=await x.invoke(x.guest,"/submissions/events","GET",undefined,owner);
+        assert.equal(response.statusCode,200);assert(Buffer.byteLength(response.body)<128*1024);
+        assert(stream.frames.every(frame=>Buffer.byteLength(frame)<64*1024));stream.destroy();
+        const dj=await x.invoke(x.admin,"/requests");assert.equal(dj.statusCode,200);assert(Buffer.byteLength(dj.body)<2*1024*1024);
+      }
+    }
+  }finally{db.close();}
 });
